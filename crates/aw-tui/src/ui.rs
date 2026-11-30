@@ -1,15 +1,18 @@
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::action::{DetailTab, InputMode};
 use crate::keymap::generate_help_rows;
+use crate::providers::PERMISSION_PROFILES;
+use crate::sessions::{sanitize_no_emoji, SessionLiveness};
 use crate::state::{
-    AppState, PillarEntry, TreeNodeKind, DISPATCH_DIFFICULTIES, DISPATCH_TEMPLATES,
+    AppState, ContinuityChoice, LaunchField, RepoNodeKind, DISPATCH_DIFFICULTIES,
+    DISPATCH_TEMPLATES,
 };
-use crate::theme::{ThemePalette, THEMES};
+use crate::theme::{Theme, ThemePalette, THEMES};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FrameGeometry {
@@ -23,7 +26,7 @@ pub struct FrameGeometry {
     pub modal: Option<Rect>,
 }
 
-/// Strictly read-only Borland Turbo Vision + TEA view renderer.
+/// Strictly read-only TEA view renderer.
 /// Never mutates `AppState` and never panics regardless of terminal geometry.
 pub fn draw(frame: &mut Frame, state: &AppState, geom: &mut FrameGeometry) {
     let area = frame.area();
@@ -37,23 +40,25 @@ pub fn draw(frame: &mut Frame, state: &AppState, geom: &mut FrameGeometry) {
     }
 
     let palette = state.theme();
-    frame.render_widget(Block::default().style(palette.base_style()), area);
+    let theme = palette.semantic();
+    frame.render_widget(Block::default().style(theme.surface_style()), area);
 
-    // Compact layout fallback for ultra-short viewports (e.g. height <= 5)
-    if area.height <= 5 || area.width < 28 {
-        draw_compact_cockpit(frame, state, geom, palette, area);
-        if state.mode != InputMode::Normal && state.mode != InputMode::Filter {
-            draw_active_modal(frame, state, geom, palette, area);
+    // Compact layout fallback for ultra-tiny viewports (e.g. 10x4 torture test)
+    if area.height <= 6 || area.width < 28 {
+        draw_compact_cockpit(frame, state, geom, &theme, area);
+        if is_modal_mode(state.mode) {
+            draw_active_modal(frame, state, geom, palette, &theme, area);
         }
         return;
     }
 
+    let footer_h = if area.height >= 16 { 2 } else { 1 };
     let vertical = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
-            Constraint::Min(2),
-            Constraint::Length(1),
+            Constraint::Min(4),
+            Constraint::Length(footer_h),
         ])
         .split(area);
 
@@ -61,36 +66,63 @@ pub fn draw(frame: &mut Frame, state: &AppState, geom: &mut FrameGeometry) {
     let body = vertical[1];
     geom.status_bar = vertical[2];
 
-    let rail_pct = if area.width < 60 { 42 } else { 36 };
-    let horizontal = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(rail_pct),
-            Constraint::Min(10),
-        ])
-        .split(body);
-
-    geom.left_rail = horizontal[0];
-    geom.center_pane = horizontal[1];
-
-    draw_header_bar(frame, state, palette, geom.header);
-    draw_left_rail(frame, state, palette, geom.left_rail);
-    draw_center_pane(frame, state, geom, palette, geom.center_pane);
-    draw_status_bar(frame, state, palette, geom.status_bar);
-
-    if matches!(
-        state.mode,
-        InputMode::Composer | InputMode::ThemePicker | InputMode::Help
-    ) {
-        draw_active_modal(frame, state, geom, palette, area);
+    // Responsive master/detail reflow:
+    // >= 100 columns -> two-column horizontal split
+    // < 100 columns  -> vertical stacked split
+    if area.width >= 100 {
+        let master_pct = match state.active_tab {
+            DetailTab::Sessions => 56,
+            DetailTab::Pillars => 42,
+            DetailTab::Repos => 42,
+            DetailTab::Tasks => 40,
+        };
+        let horiz = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(master_pct),
+                Constraint::Min(28),
+            ])
+            .split(body);
+        geom.left_rail = horiz[0];
+        geom.center_pane = horiz[1];
+    } else {
+        let vert_split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Percentage(46),
+                Constraint::Min(4),
+            ])
+            .split(body);
+        geom.left_rail = vert_split[0];
+        geom.center_pane = vert_split[1];
     }
+
+    draw_header_bar(frame, state, &theme, geom.header);
+    draw_master_pane(frame, state, &theme, geom.left_rail);
+    draw_inspector_pane(frame, state, geom, &theme, geom.center_pane);
+    draw_footer_bars(frame, state, &theme, geom.status_bar);
+
+    if is_modal_mode(state.mode) {
+        draw_active_modal(frame, state, geom, palette, &theme, area);
+    }
+}
+
+const fn is_modal_mode(mode: InputMode) -> bool {
+    matches!(
+        mode,
+        InputMode::LaunchModal
+            | InputMode::ConfirmKillSession
+            | InputMode::Composer
+            | InputMode::ThemePicker
+            | InputMode::Help
+    )
 }
 
 fn draw_compact_cockpit(
     frame: &mut Frame,
     state: &AppState,
     geom: &mut FrameGeometry,
-    palette: &ThemePalette,
+    theme: &Theme,
     area: Rect,
 ) {
     let rows = Layout::default()
@@ -109,7 +141,7 @@ fn draw_compact_cockpit(
 
     let title = truncate_chars(
         &format!(
-            "AW-TUI [{}] {}",
+            "AW COCKPIT [{}] {}",
             state.mode.label(),
             state
                 .selected_pillar()
@@ -118,103 +150,163 @@ fn draw_compact_cockpit(
         ),
         area.width as usize,
     );
-    frame.render_widget(Paragraph::new(title).style(palette.header_style()), rows[0]);
+    frame.render_widget(Paragraph::new(title).style(theme.tab_active_style()), rows[0]);
 
     let summary = match state.active_tab {
-        DetailTab::OverviewSeams => state
+        DetailTab::Pillars => state
             .selected_pillar()
-            .map(|p| format!("{} ({})", p.branch, p.cleanliness_badge()))
-            .unwrap_or_else(|| "Overview".to_string()),
-        DetailTab::TasksOrchestrator => format!("Tasks: {}", state.tasks.len()),
-        DetailTab::VerifierOutput => {
-            if state.verifier.active_run_id.is_some() {
-                "Verifier: RUNNING".to_string()
-            } else if let Some(ref s) = state.verifier.last_summary {
-                if s.accepted {
-                    "Verifier: PASS".to_string()
-                } else {
-                    "Verifier: FAIL".to_string()
-                }
-            } else {
-                "Verifier: IDLE".to_string()
-            }
-        }
+            .map(|p| format!("{} [{}]", p.branch, p.cleanliness_badge()))
+            .unwrap_or_else(|| "Pillars".to_string()),
+        DetailTab::Repos => format!("Repos: {}", state.repositories.len()),
+        DetailTab::Sessions => format!("Sessions: {}", state.filtered_sessions.len()),
+        DetailTab::Tasks => format!("Tasks: {}", state.tasks.len()),
     };
     frame.render_widget(
-        Paragraph::new(truncate_chars(&summary, rows[1].width as usize)).style(palette.base_style()),
+        Paragraph::new(truncate_chars(&summary, rows[1].width as usize))
+            .style(theme.surface_style()),
         rows[1],
     );
 
     if rows[2].height > 0 {
+        let clean_status = sanitize_no_emoji(&state.status_banner);
         frame.render_widget(
-            Paragraph::new(truncate_chars(&state.status_banner, rows[2].width as usize))
-                .style(palette.status_bar_style()),
+            Paragraph::new(truncate_chars(&clean_status, rows[2].width as usize))
+                .style(theme.elevated_style()),
             rows[2],
         );
     }
 }
 
-fn draw_header_bar(frame: &mut Frame, state: &AppState, palette: &ThemePalette, area: Rect) {
+fn draw_header_bar(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let repo_label = state
+    frame.render_widget(Block::default().style(theme.elevated_style()), area);
+
+    let repo_name = state
         .selected_repo()
         .map(|r| r.name.as_str())
         .unwrap_or("workspace");
-    let pillar_label = state
-        .selected_pillar()
-        .map(|p| p.name.as_str())
-        .unwrap_or("-");
-    let verifier_badge = if state.verifier.active_run_id.is_some() {
-        let spinner = ["|", "/", "-", "\\"][(state.tick_count as usize) % 4];
-        format!("GATE:{spinner}")
-    } else if let Some(ref sum) = state.verifier.last_summary {
-        if sum.accepted {
-            "GATE:PASS".to_string()
-        } else {
-            "GATE:FAIL".to_string()
-        }
-    } else {
-        "GATE:IDLE".to_string()
-    };
+    let live_count = state.total_live_sessions();
+    let sess_count = state.scoped_session_indices.len();
 
-    let full = format!(
-        " AW-TUI COCKPIT :: repo={repo_label} :: pillar={pillar_label} :: {verifier_badge} :: theme={} :: [F1/?] Help ",
-        palette.name
+    let mut spans: Vec<Span> = vec![
+        Span::styled(" AW COCKPIT ", theme.tab_active_style()),
+        Span::styled(" | ", theme.muted_style()),
+        Span::styled(
+            truncate_chars(repo_name, 18),
+            theme.primary_accent_style(),
+        ),
+        Span::styled(" | ", theme.muted_style()),
+    ];
+
+    let tab_labels = [
+        (
+            DetailTab::Pillars,
+            format!("[1] Pillars ({})", state.pillars.len()),
+        ),
+        (DetailTab::Repos, "[2] Repos".to_string()),
+        (
+            DetailTab::Sessions,
+            format!("[3] Sessions ({sess_count})"),
+        ),
+        (DetailTab::Tasks, "[4] Tasks".to_string()),
+    ];
+
+    for (idx, (tab, label)) in tab_labels.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::raw(" "));
+        }
+        if *tab == state.active_tab {
+            spans.push(Span::styled(format!(" {label} "), theme.tab_active_style()));
+        } else {
+            spans.push(Span::styled(format!(" {label} "), theme.elevated_style()));
+        }
+    }
+
+    if area.width >= 86 {
+        spans.push(Span::styled(" | ", theme.muted_style()));
+        let live_style = if live_count > 0 {
+            theme.live_style()
+        } else {
+            theme.muted_style()
+        };
+        spans.push(Span::styled(format!("LIVE: {live_count}"), live_style));
+    }
+
+    if area.width >= 112 {
+        spans.push(Span::styled("  PROVIDERS: ", theme.muted_style()));
+        let any_installed = state.providers.iter().any(|p| p.installed);
+        for (i, prov) in state.providers.iter().take(4).enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(", ", theme.muted_style()));
+            }
+            let st = if !any_installed || prov.installed {
+                theme.provider_style(&prov.id)
+            } else {
+                theme.muted_style()
+            };
+            spans.push(Span::styled(prov.id.clone(), st));
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(spans)).style(theme.elevated_style()),
+        area,
     );
-    let text = pad_or_truncate(&full, area.width as usize);
-    frame.render_widget(Paragraph::new(text).style(palette.header_style()), area);
 }
 
-fn draw_left_rail(frame: &mut Frame, state: &AppState, palette: &ThemePalette, area: Rect) {
+fn draw_master_pane(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
     if area.width < 4 || area.height < 3 {
         return;
     }
 
-    let is_filter_focused = state.mode == InputMode::Filter;
-    let border_style = if is_filter_focused || state.mode == InputMode::Normal {
-        palette.active_border_style()
+    let is_filter = state.mode == InputMode::Filter;
+    let border_style = if state.mode == InputMode::Normal || is_filter {
+        theme.border_focus_style()
     } else {
-        palette.inactive_border_style()
+        theme.border_muted_style()
     };
 
-    let title = if !state.filter_query.is_empty() || is_filter_focused {
-        format!(
-            " Tree [{}/{}] ",
-            state.filtered_tree.len(),
-            state.tree_items.len()
-        )
-    } else {
-        format!(" Workspaces & 9 Pillars ({}) ", state.pillars.len())
+    let base_title = match state.active_tab {
+        DetailTab::Pillars => format!(
+            " Hydrogen Pillars ({}/{}) ",
+            state.filtered_pillars.len(),
+            state.pillars.len()
+        ),
+        DetailTab::Repos => format!(
+            " Repositories & Sets ({}/{}) ",
+            state.filtered_repos.len(),
+            state.repo_nodes.len()
+        ),
+        DetailTab::Sessions => {
+            let scope = if state.sessions_global_scope {
+                "Global"
+            } else {
+                "Workspace"
+            };
+            format!(
+                " Sessions [{scope} · {}/{}] (g: toggle scope) ",
+                state.filtered_sessions.len(),
+                state.scoped_session_indices.len()
+            )
+        }
+        DetailTab::Tasks => format!(
+            " Coordination Tasks ({}/{}) ",
+            state.filtered_tasks.len(),
+            state.tasks.len()
+        ),
     };
 
     let block = Block::default()
-        .title(truncate_chars(&title, area.width.saturating_sub(2) as usize))
+        .title(truncate_chars(
+            &base_title,
+            area.width.saturating_sub(2) as usize,
+        ))
         .borders(Borders::ALL)
-        .border_type(BorderType::Double)
+        .border_type(BorderType::Rounded)
         .border_style(border_style)
-        .style(palette.base_style());
+        .style(theme.surface_style());
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -222,422 +314,697 @@ fn draw_left_rail(frame: &mut Frame, state: &AppState, palette: &ThemePalette, a
         return;
     }
 
-    let tree_area = if is_filter_focused || !state.filter_query.is_empty() {
-        if inner.height >= 3 {
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Length(1), Constraint::Min(1)])
-                .split(inner);
-            let cursor = if is_filter_focused { "_" } else { "" };
-            let filter_line = format!("/ {}{cursor}", state.filter_query);
-            frame.render_widget(
-                Paragraph::new(truncate_chars(&filter_line, chunks[0].width as usize))
-                    .style(palette.accent_style()),
-                chunks[0],
-            );
-            chunks[1]
-        } else {
-            inner
-        }
+    let content_area = if (is_filter || !state.filter_query.is_empty()) && inner.height >= 3 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(inner);
+        let cursor = if is_filter { "_" } else { "" };
+        let filter_line = format!(" / {}{cursor}", sanitize_no_emoji(&state.filter_query));
+        frame.render_widget(
+            Paragraph::new(truncate_chars(&filter_line, chunks[0].width as usize))
+                .style(theme.primary_accent_style()),
+            chunks[0],
+        );
+        chunks[1]
     } else {
         inner
     };
 
-    if state.filtered_tree.is_empty() {
+    match state.active_tab {
+        DetailTab::Pillars => draw_pillars_list(frame, state, theme, content_area),
+        DetailTab::Repos => draw_repos_list(frame, state, theme, content_area),
+        DetailTab::Sessions => draw_sessions_table(frame, state, theme, content_area),
+        DetailTab::Tasks => draw_tasks_list(frame, state, theme, content_area),
+    }
+}
+
+fn draw_pillars_list(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
+    if state.filtered_pillars.is_empty() {
         frame.render_widget(
-            Paragraph::new("No matching entries.").style(palette.muted_style()),
-            tree_area,
+            Paragraph::new(" No pillars match active filter.").style(theme.muted_style()),
+            area,
         );
         return;
     }
 
-    let visible_rows = tree_area.height as usize;
-    let scroll_offset = if state.selected_pos >= visible_rows {
-        state.selected_pos + 1 - visible_rows
-    } else {
-        0
-    };
-
+    let visible_rows = area.height as usize;
+    let offset = scroll_window_offset(state.pillar_selected_pos, visible_rows);
     let mut items = Vec::with_capacity(visible_rows);
+
     for (vis_idx, scored) in state
-        .filtered_tree
+        .filtered_pillars
         .iter()
         .enumerate()
-        .skip(scroll_offset)
+        .skip(offset)
         .take(visible_rows)
     {
-        let node = &state.tree_items[scored.index];
-        let is_selected = vis_idx == state.selected_pos;
-        let prefix = if is_selected { "> " } else { "  " };
-        let indent = if node.depth > 0 { "  " } else { "" };
-        let raw = format!("{prefix}{indent}{}", node.display_label);
-        let clipped = truncate_chars(&raw, tree_area.width as usize);
-
-        let base = if is_selected {
-            palette.selected_row_style()
+        let p = &state.pillars[scored.index];
+        let selected = vis_idx == state.pillar_selected_pos;
+        let row_base = if selected {
+            theme.selected_style()
         } else {
-            match node.kind {
-                TreeNodeKind::Repository(_) => palette.base_style().add_modifier(Modifier::BOLD),
-                TreeNodeKind::Pillar(_) => palette.base_style(),
-                TreeNodeKind::WorktreeSet(_) => palette.muted_style(),
-            }
+            theme.surface_style()
+        };
+        let marker = if selected { "> " } else { "  " };
+        let badge = p.cleanliness_badge();
+        let badge_style = if selected {
+            row_base
+        } else if !p.checkout_exists {
+            theme.muted_style()
+        } else if p.dirty_count == 0 {
+            theme.ok_style()
+        } else {
+            theme.warn_style()
         };
 
-        let spans = if !state.filter_query.is_empty() && !is_selected {
+        let mut spans = vec![
+            Span::styled(format!("{marker}{:<11} ", p.name), row_base),
+            Span::styled(
+                format!("{:<17} ", truncate_chars(&p.branch, 17)),
+                if selected { row_base } else { theme.muted_style() },
+            ),
+            Span::styled(format!("[{badge}]"), badge_style),
+        ];
+
+        if p.live_sessions > 0 {
+            spans.push(Span::raw(" "));
+            spans.push(Span::styled(
+                format!("[LIVE:{}]", p.live_sessions),
+                if selected { row_base } else { theme.live_style() },
+            ));
+        }
+        if !p.mcp_servers.is_empty() && area.width >= 52 {
+            spans.push(Span::styled(
+                format!(" · mcp:{}", p.mcp_summary()),
+                if selected { row_base } else { theme.muted_style() },
+            ));
+        }
+
+        items.push(ListItem::new(Line::from(spans)).style(row_base));
+    }
+
+    frame.render_widget(List::new(items), area);
+}
+
+fn draw_repos_list(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
+    if state.filtered_repos.is_empty() {
+        frame.render_widget(
+            Paragraph::new(" No repositories match active filter.").style(theme.muted_style()),
+            area,
+        );
+        return;
+    }
+
+    let visible_rows = area.height as usize;
+    let offset = scroll_window_offset(state.repo_selected_pos, visible_rows);
+    let mut items = Vec::with_capacity(visible_rows);
+
+    for (vis_idx, scored) in state
+        .filtered_repos
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(visible_rows)
+    {
+        let node = &state.repo_nodes[scored.index];
+        let selected = vis_idx == state.repo_selected_pos;
+        let marker = if selected { "> " } else { "  " };
+        let style = if selected {
+            theme.selected_style()
+        } else {
+            match node.kind {
+                RepoNodeKind::Repository(_) => theme.surface_style().add_modifier(Modifier::BOLD),
+                RepoNodeKind::WorktreeSet(_) => theme.muted_style(),
+            }
+        };
+        let line = truncate_chars(&format!("{marker}{}", node.display_label), area.width as usize);
+        items.push(ListItem::new(Line::from(Span::styled(line, style))));
+    }
+
+    frame.render_widget(List::new(items), area);
+}
+
+fn draw_sessions_table(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+
+    let show_header = area.height >= 3;
+    let list_area = if show_header {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .split(area);
+        let hdr = if area.width >= 76 {
+            format!(
+                "  {:<7} {:<7} {:<15} {:<15} {:<12} TITLE / LAST PROMPT",
+                "STATE", "PROV", "SESSION ID", "TARGET", "UPDATED"
+            )
+        } else {
+            format!("  {:<6} {:<6} {:<12} TARGET", "STATE", "PROV", "SESSION ID")
+        };
+        frame.render_widget(
+            Paragraph::new(truncate_chars(&hdr, chunks[0].width as usize))
+                .style(theme.muted_style().add_modifier(Modifier::BOLD)),
+            chunks[0],
+        );
+        chunks[1]
+    } else {
+        area
+    };
+
+    if state.filtered_sessions.is_empty() {
+        let hint = if state.sessions_global_scope {
+            " No live or saved sessions matched. Launch an agent or press r to refresh."
+        } else {
+            " No sessions in current workspace. Press [g] for global sessions or [Enter] on a Pillar."
+        };
+        frame.render_widget(
+            Paragraph::new(truncate_chars(hint, list_area.width as usize))
+                .style(theme.muted_style()),
+            list_area,
+        );
+        return;
+    }
+
+    let visible_rows = list_area.height as usize;
+    let offset = scroll_window_offset(state.session_selected_pos, visible_rows);
+    let mut items = Vec::with_capacity(visible_rows);
+
+    for (vis_idx, scored) in state
+        .filtered_sessions
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(visible_rows)
+    {
+        let raw_idx = state.scoped_session_indices[scored.index];
+        let sess = &state.sessions[raw_idx];
+        let selected = vis_idx == state.session_selected_pos;
+        let row_style = if selected {
+            theme.selected_style()
+        } else {
+            theme.surface_style()
+        };
+        let marker = if selected { "> " } else { "  " };
+        let state_str = format!("[{}]", sess.state.badge());
+        let state_style = if selected {
+            row_style
+        } else if sess.state == SessionLiveness::Live {
+            theme.live_style()
+        } else {
+            theme.muted_style()
+        };
+        let prov_upper = sess.provider.to_ascii_uppercase();
+        let prov_style = if selected {
+            row_style
+        } else {
+            theme.provider_style(&sess.provider)
+        };
+
+        let spans = if list_area.width >= 76 {
+            let fixed_used = 2 + 8 + 8 + 16 + 16 + 13;
+            let title_budget = (list_area.width as usize).saturating_sub(fixed_used).max(6);
             vec![
-                Span::styled(clipped, base),
+                Span::styled(marker, row_style),
+                Span::styled(format!("{state_str:<7} "), state_style),
+                Span::styled(format!("{prov_upper:<7} "), prov_style),
                 Span::styled(
-                    format!(" ({})", scored.score),
-                    palette.accent_style(),
+                    format!("{:<15} ", truncate_chars(&sess.short_sid(), 15)),
+                    row_style,
+                ),
+                Span::styled(
+                    format!("{:<15} ", truncate_chars(&sess.target_label, 15)),
+                    if selected {
+                        row_style
+                    } else {
+                        theme.primary_accent_style()
+                    },
+                ),
+                Span::styled(
+                    format!("{:<12} ", truncate_chars(&sess.updated_at, 12)),
+                    if selected { row_style } else { theme.muted_style() },
+                ),
+                Span::styled(
+                    truncate_chars(&sanitize_no_emoji(&sess.title), title_budget),
+                    row_style,
                 ),
             ]
         } else {
-            vec![Span::styled(clipped, base)]
+            let target_budget = (list_area.width as usize).saturating_sub(28).max(4);
+            vec![
+                Span::styled(marker, row_style),
+                Span::styled(format!("{:<6} ", sess.state.badge()), state_style),
+                Span::styled(format!("{prov_upper:<6} "), prov_style),
+                Span::styled(
+                    format!("{:<12} ", truncate_chars(&sess.short_sid(), 12)),
+                    row_style,
+                ),
+                Span::styled(truncate_chars(&sess.target_label, target_budget), row_style),
+            ]
         };
-        items.push(ListItem::new(Line::from(spans)));
+
+        items.push(ListItem::new(Line::from(spans)).style(row_style));
     }
 
-    frame.render_widget(List::new(items), tree_area);
+    frame.render_widget(List::new(items), list_area);
 }
 
-fn draw_center_pane(
+fn draw_tasks_list(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
+    if state.filtered_tasks.is_empty() {
+        let lines = vec![
+            Line::from(Span::styled(
+                " No coordination tasks recorded yet.",
+                theme.muted_style(),
+            )),
+            Line::from(" Press [d] to compose & dispatch a task, or [c]/[v] to run verifier gates."),
+        ];
+        frame.render_widget(Paragraph::new(lines).style(theme.surface_style()), area);
+        return;
+    }
+
+    let visible_rows = area.height as usize;
+    let offset = scroll_window_offset(state.task_selected_pos, visible_rows);
+    let mut items = Vec::with_capacity(visible_rows);
+
+    for (vis_idx, scored) in state
+        .filtered_tasks
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(visible_rows)
+    {
+        let t = &state.tasks[scored.index];
+        let selected = vis_idx == state.task_selected_pos;
+        let row_style = if selected {
+            theme.selected_style()
+        } else {
+            theme.surface_style()
+        };
+        let marker = if selected { "> " } else { "  " };
+        let status_style = if selected {
+            row_style
+        } else {
+            match t.status.as_str() {
+                "completed" | "integration_ready" | "ready_for_pr" => theme.ok_style(),
+                "blocked" => theme.err_style(),
+                _ => theme.warn_style(),
+            }
+        };
+        let spans = vec![
+            Span::styled(marker, row_style),
+            Span::styled(format!("{:<18} ", truncate_chars(&t.task_id, 18)), row_style),
+            Span::styled(format!("[{}] ", t.status), status_style),
+            Span::styled(
+                format!("seam={} lead={}", t.seam, t.lead),
+                if selected { row_style } else { theme.muted_style() },
+            ),
+        ];
+        items.push(ListItem::new(Line::from(spans)).style(row_style));
+    }
+
+    frame.render_widget(List::new(items), area);
+}
+
+fn draw_inspector_pane(
     frame: &mut Frame,
     state: &AppState,
     geom: &mut FrameGeometry,
-    palette: &ThemePalette,
+    theme: &Theme,
     area: Rect,
 ) {
     if area.width < 4 || area.height < 3 {
         return;
     }
 
+    let title = match state.active_tab {
+        DetailTab::Pillars => " Pillar & Active Sessions Inspector ",
+        DetailTab::Repos => " Repository & Worktree Set Inspector ",
+        DetailTab::Sessions => " Session ID & Continuity Inspector ",
+        DetailTab::Tasks => " Task Ledger, Orchestrator & Gate Output ",
+    };
+
     let block = Block::default()
-        .title(" Pillar & Workspace Inspector ")
+        .title(truncate_chars(title, area.width.saturating_sub(2) as usize))
         .borders(Borders::ALL)
-        .border_type(BorderType::Plain)
-        .border_style(palette.inactive_border_style())
-        .style(palette.base_style());
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_muted_style())
+        .style(theme.surface_style());
 
     let inner = block.inner(area);
+    geom.center_body = inner;
     frame.render_widget(block, area);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
 
-    if inner.height < 3 {
-        geom.center_body = inner;
-        draw_center_tab_body(frame, state, palette, inner);
-        return;
-    }
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(2), Constraint::Min(1)])
-        .split(inner);
-
-    geom.center_tabs = chunks[0];
-    geom.center_body = chunks[1];
-
-    let tab_titles: Vec<Line> = DetailTab::ALL
-        .iter()
-        .map(|t| Line::from(t.title()))
-        .collect();
-    let selected_tab_idx = DetailTab::ALL
-        .iter()
-        .position(|t| *t == state.active_tab)
-        .unwrap_or(0);
-
-    let tabs = Tabs::new(tab_titles)
-        .select(selected_tab_idx)
-        .style(palette.muted_style())
-        .highlight_style(palette.selected_row_style())
-        .divider(" | ")
-        .block(Block::default().borders(Borders::BOTTOM).border_style(palette.inactive_border_style()));
-
-    frame.render_widget(tabs, geom.center_tabs);
-    draw_center_tab_body(frame, state, palette, geom.center_body);
-}
-
-fn draw_center_tab_body(
-    frame: &mut Frame,
-    state: &AppState,
-    palette: &ThemePalette,
-    area: Rect,
-) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
     let lines = match state.active_tab {
-        DetailTab::OverviewSeams => build_overview_lines(state, palette),
-        DetailTab::TasksOrchestrator => build_tasks_lines(state, palette),
-        DetailTab::VerifierOutput => build_verifier_lines(state, palette),
+        DetailTab::Pillars => build_pillar_inspector_lines(state, theme),
+        DetailTab::Repos => build_repo_inspector_lines(state, theme),
+        DetailTab::Sessions => build_session_inspector_lines(state, theme),
+        DetailTab::Tasks => build_tasks_and_verifier_lines(state, theme),
     };
 
     let paragraph = Paragraph::new(lines)
-        .style(palette.base_style())
+        .style(theme.surface_style())
         .wrap(Wrap { trim: false })
         .scroll((state.detail_scroll, 0));
-    frame.render_widget(paragraph, area);
+    frame.render_widget(paragraph, inner);
 }
 
-fn build_overview_lines<'a>(state: &'a AppState, palette: &ThemePalette) -> Vec<Line<'a>> {
+fn build_pillar_inspector_lines<'a>(state: &'a AppState, theme: &Theme) -> Vec<Line<'a>> {
     let mut lines = Vec::new();
+    let Some(pillar) = state.selected_pillar() else {
+        lines.push(Line::from("Select a Hydrogen pillar in the master list."));
+        return lines;
+    };
 
-    if let Some(pillar) = state.selected_pillar() {
-        append_pillar_overview(&mut lines, pillar, palette);
-    } else if let Some(repo) = state.selected_repo() {
-        lines.push(Line::from(vec![
-            Span::styled("Repository: ", palette.muted_style()),
-            Span::styled(repo.name.clone(), palette.accent_style()),
-        ]));
-        lines.push(Line::from(format!(
-            "Path:       {}",
-            repo.local_path.display()
-        )));
-        lines.push(Line::from(format!("Branch:     {}", repo.branch)));
-        lines.push(Line::from(format!("Worktrees:  {}", repo.worktree_count)));
-    } else {
-        lines.push(Line::from("Select a repository or Hydrogen pillar in the left rail."));
-    }
-
-    if let Some(ws) = state.selected_worktree_set() {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "-- Active Workspace Manifest --",
-            palette.accent_style(),
-        )));
-        lines.push(Line::from(format!(
-            "Set: {}  |  Mode: {}  |  Live Sessions: {}/{}",
-            ws.set_name, ws.layout_mode, ws.live_sessions, ws.total_sessions
-        )));
-        for slot in &ws.agents {
-            lines.push(Line::from(format!(
-                "  - {:<10} provider={:<8} role={:<9} profile={:<13} branch={}",
-                slot.role, slot.provider, slot.assignment_role, slot.profile, slot.branch
-            )));
-        }
-    }
-
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Actions: [c] Run Check  [v] Run Full Verify  [d] Dispatch Task  [Enter/o] Open 2x2 Tmux Cockpit",
-        palette.muted_style(),
-    )));
-    lines
-}
-
-fn append_pillar_overview<'a>(
-    lines: &mut Vec<Line<'a>>,
-    pillar: &'a PillarEntry,
-    palette: &ThemePalette,
-) {
     let state_style = if !pillar.checkout_exists {
-        palette.muted_style()
+        theme.muted_style()
     } else if pillar.dirty_count == 0 {
-        palette.ok_style()
+        theme.ok_style()
     } else {
-        palette.warn_style()
+        theme.warn_style()
     };
 
     lines.push(Line::from(vec![
-        Span::styled("Pillar:       ", palette.muted_style()),
-        Span::styled(format!("pillar/{}", pillar.name), palette.accent_style()),
+        Span::styled("Pillar:       ", theme.muted_style()),
+        Span::styled(format!("pillar/{}", pillar.name), theme.primary_accent_style()),
         Span::raw("  ["),
         Span::styled(pillar.cleanliness_badge(), state_style),
         Span::raw("]"),
     ]));
     lines.push(Line::from(vec![
-        Span::styled("Scope:        ", palette.muted_style()),
-        Span::raw(pillar.label.clone()),
+        Span::styled("Scope:        ", theme.muted_style()),
+        Span::raw(sanitize_no_emoji(&pillar.label)),
     ]));
     lines.push(Line::from(vec![
-        Span::styled("Workspace ID: ", palette.muted_style()),
-        Span::raw(pillar.workspace_id.clone()),
+        Span::styled("Branch:       ", theme.muted_style()),
+        Span::raw(format!("{}  (workspace_id: {})", pillar.branch, pillar.workspace_id)),
     ]));
     lines.push(Line::from(vec![
-        Span::styled("Checkout:     ", palette.muted_style()),
+        Span::styled("Worktree:     ", theme.muted_style()),
         Span::raw(format!(
             "{} ({})",
             pillar.checkout_path.display(),
             if pillar.checkout_exists {
                 "mounted"
             } else {
-                "not created yet"
+                "unmounted"
             }
-        )),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("Telemetry:    ", palette.muted_style()),
-        Span::raw(format!(
-            "{} live tmux session(s)  |  {} active task(s)  |  lead={}",
-            pillar.live_sessions, pillar.active_tasks, pillar.lead_role
         )),
     ]));
     lines.push(Line::from(""));
 
+    // Active Sessions & Live @aw_provider_session_id section
+    let pillar_sessions = state.sessions_for_pillar(pillar);
+    let live_list: Vec<_> = pillar_sessions
+        .iter()
+        .copied()
+        .filter(|s| s.state == SessionLiveness::Live)
+        .collect();
+    let saved_count = pillar_sessions
+        .iter()
+        .filter(|s| s.state == SessionLiveness::Saved)
+        .count();
+
     lines.push(Line::from(Span::styled(
-        "-- Cargo Aliases & Target Crates --",
-        palette.accent_style(),
+        format!(
+            "── Active Sessions ({} live · {} saved) ──",
+            live_list.len(),
+            saved_count
+        ),
+        theme.primary_accent_style(),
+    )));
+    if live_list.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  No live tmux agent sessions on this pillar. Press [Enter] to configure Solo / Pair / Grid.",
+            theme.muted_style(),
+        )));
+    } else {
+        for ls in live_list {
+            let role = ls.role.as_deref().unwrap_or("worker").to_ascii_uppercase();
+            let prof = ls.profile.as_deref().unwrap_or("pillar-writer");
+            lines.push(Line::from(vec![
+                Span::styled("  [LIVE] ", theme.live_style()),
+                Span::styled(
+                    format!("{:<7} ", ls.provider.to_ascii_uppercase()),
+                    theme.provider_style(&ls.provider),
+                ),
+                Span::raw(format!("{role:<12} [{prof}]  ")),
+                Span::styled(
+                    format!("sid:{}", ls.session_id),
+                    theme.primary_accent_style(),
+                ),
+            ]));
+        }
+    }
+    lines.push(Line::from(""));
+
+    lines.push(Line::from(Span::styled(
+        "── Cargo Aliases & Scoped Environment ──",
+        theme.primary_accent_style(),
     )));
     lines.push(Line::from(format!(
-        "Check Alias:  cargo {}   -> [{}]",
+        "  Check:      cargo {:<16} -> [{}]",
         pillar.check_alias,
         pillar.check_crates.join(", ")
     )));
     lines.push(Line::from(format!(
-        "Test Alias:   cargo {}    -> [{}]",
+        "  Test:       cargo {:<16} -> [{}]",
         pillar.test_alias,
         pillar.test_crates.join(", ")
     )));
-    lines.push(Line::from(
-        "Build Env:    CARGO_INCREMENTAL=0  RUSTC_WRAPPER=/opt/homebrew/bin/sccache",
-    ));
-    lines.push(Line::from(""));
-
-    lines.push(Line::from(Span::styled(
-        "-- Scoped MCP Servers & Python Environment --",
-        palette.accent_style(),
-    )));
-    if pillar.mcp_servers.is_empty() {
-        lines.push(Line::from("Scoped MCPs:  none (lean context window enforced)"));
-    } else {
-        for mcp in &pillar.mcp_servers {
-            lines.push(Line::from(format!("Scoped MCP:   {} ({})", mcp.name, mcp.path)));
-        }
-    }
     lines.push(Line::from(format!(
-        "Python Env:   {}",
+        "  Scoped MCP: {}  |  Python: {}",
+        pillar.mcp_summary(),
         pillar.python_env.as_deref().unwrap_or("none")
     )));
     lines.push(Line::from(""));
 
     lines.push(Line::from(Span::styled(
-        "-- Seam Path Ownership Globs --",
-        palette.accent_style(),
+        "── Seam Path Ownership ──",
+        theme.primary_accent_style(),
     )));
     for glob in &pillar.seam_paths {
-        lines.push(Line::from(format!("  * {glob}")));
+        lines.push(Line::from(format!("  · {glob}")));
     }
-}
-
-fn build_tasks_lines<'a>(state: &'a AppState, palette: &ThemePalette) -> Vec<Line<'a>> {
-    let mut lines = Vec::new();
-    let wid = state.selected_workspace_id().unwrap_or("-");
-    lines.push(Line::from(vec![
-        Span::styled("Coordination Ledger for ", palette.muted_style()),
-        Span::styled(wid.to_string(), palette.accent_style()),
-    ]));
-    lines.push(Line::from(""));
-
-    let scoped_tasks = state.tasks_for_selection();
-    if scoped_tasks.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "No .coordination/*/state.json tasks recorded for this workspace yet.",
-            palette.muted_style(),
-        )));
-        lines.push(Line::from(
-            "Press [d] to open the Task Dispatch Composer and stage/dispatch a new task.",
-        ));
-    } else {
-        lines.push(Line::from(Span::styled(
-            format!("-- Active & Recent Tasks ({}) --", scoped_tasks.len()),
-            palette.accent_style(),
-        )));
-        for task in scoped_tasks {
-            let status_style = match task.status.as_str() {
-                "completed" | "integration_ready" | "ready_for_pr" => palette.ok_style(),
-                "blocked" => palette.err_style(),
-                _ => palette.warn_style(),
-            };
-            lines.push(Line::from(vec![
-                Span::styled(format!("[{}] ", task.task_id), palette.accent_style()),
-                Span::styled(task.status.clone(), status_style),
-                Span::raw(format!(
-                    "  stage={}  seam={}  lead={}",
-                    task.stage, task.seam, task.lead
-                )),
-            ]));
-            if !task.objective.is_empty() {
-                lines.push(Line::from(format!(
-                    "  Objective: {}",
-                    truncate_chars(&task.objective, 110)
-                )));
-            }
-            for r in &task.roles {
-                let role_badge = match r.state.as_str() {
-                    "completed" => palette.ok_style(),
-                    "blocked" => palette.err_style(),
-                    "in_progress" | "dispatched" => palette.warn_style(),
-                    _ => palette.muted_style(),
-                };
-                lines.push(Line::from(vec![
-                    Span::raw(format!("    role {:<11} ({:<7}) -> ", r.role, r.provider)),
-                    Span::styled(r.state.clone(), role_badge),
-                    Span::raw(if r.commits.is_empty() {
-                        String::new()
-                    } else {
-                        format!("  commits={}", r.commits.len())
-                    }),
-                ]));
-                if !r.summary.is_empty() {
-                    lines.push(Line::from(format!(
-                        "      summary: {}",
-                        truncate_chars(&r.summary, 96)
-                    )));
-                }
-                for b in &r.blockers {
-                    lines.push(Line::from(Span::styled(
-                        format!("      blocker: {}", truncate_chars(b, 92)),
-                        palette.err_style(),
-                    )));
-                }
-            }
-            lines.push(Line::from(""));
-        }
-    }
-
-    lines.push(Line::from(Span::styled(
-        "-- Orchestrator Snapshot (.orchestrator/snapshot.md) --",
-        palette.accent_style(),
-    )));
-    if let Some(snap) = state.orchestrator_snapshot_for_selection() {
-        for raw_line in snap.lines().take(60) {
-            lines.push(Line::from(raw_line.to_string()));
-        }
-    } else {
-        lines.push(Line::from(Span::styled(
-            "No .orchestrator/snapshot.md written yet for this workspace.",
-            palette.muted_style(),
-        )));
-    }
-
     lines
 }
 
-fn build_verifier_lines<'a>(state: &'a AppState, palette: &ThemePalette) -> Vec<Line<'a>> {
+fn build_repo_inspector_lines<'a>(state: &'a AppState, theme: &Theme) -> Vec<Line<'a>> {
     let mut lines = Vec::new();
+    if let Some(ws) = state.selected_worktree_set() {
+        lines.push(Line::from(vec![
+            Span::styled("Worktree Set: ", theme.muted_style()),
+            Span::styled(ws.set_name.clone(), theme.primary_accent_style()),
+            Span::raw(format!("  (mode: {})", ws.layout_mode)),
+        ]));
+        lines.push(Line::from(format!(
+            "Workspace ID: {}  |  Live: {}/{}",
+            ws.workspace_id, ws.live_sessions, ws.total_sessions
+        )));
+        lines.push(Line::from(format!("Root Path:    {}", ws.root_path.display())));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "── Configured Agent Slots ──",
+            theme.primary_accent_style(),
+        )));
+        for slot in &ws.agents {
+            lines.push(Line::from(vec![
+                Span::raw(format!("  · {:<10} ", slot.role)),
+                Span::styled(
+                    format!("{:<8} ", slot.provider.to_ascii_uppercase()),
+                    theme.provider_style(&slot.provider),
+                ),
+                Span::raw(format!(
+                    "role={:<10} profile={:<14} branch={}",
+                    slot.assignment_role, slot.profile, slot.branch
+                )),
+            ]));
+        }
+        return lines;
+    }
+
+    if let Some(repo) = state.selected_repo() {
+        let mounted = state
+            .pillars
+            .iter()
+            .filter(|p| p.repo_id == repo.id && p.checkout_exists)
+            .count();
+        lines.push(Line::from(vec![
+            Span::styled("Repository:   ", theme.muted_style()),
+            Span::styled(repo.name.clone(), theme.primary_accent_style()),
+            Span::raw("  ["),
+            Span::styled(
+                repo.cleanliness_badge(),
+                if repo.dirty_count == 0 {
+                    theme.ok_style()
+                } else {
+                    theme.warn_style()
+                },
+            ),
+            Span::raw("]"),
+        ]));
+        lines.push(Line::from(format!(
+            "Local Path:   {}",
+            repo.local_path.display()
+        )));
+        lines.push(Line::from(format!(
+            "Branch:       {}  (trunk: {})",
+            repo.branch,
+            repo.trunk_branch.as_deref().unwrap_or("main")
+        )));
+        lines.push(Line::from(format!(
+            "Worktrees:    {} total  |  {}/{} Hydrogen pillars mounted  |  {} saved sets",
+            repo.worktree_count,
+            mounted,
+            state.pillars.iter().filter(|p| p.repo_id == repo.id).count(),
+            repo.agent_set_count
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Press [Enter] or [o] to open the Launch Configurator for this repository.",
+            theme.muted_style(),
+        )));
+    } else {
+        lines.push(Line::from("No repository discovered."));
+    }
+    lines
+}
+
+fn build_session_inspector_lines<'a>(state: &'a AppState, theme: &Theme) -> Vec<Line<'a>> {
+    let mut lines = Vec::new();
+    let Some(sess) = state.selected_session() else {
+        lines.push(Line::from(Span::styled(
+            "Select a live or saved session in the Sessions table.",
+            theme.muted_style(),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(
+            "Tip: Press [g] to toggle between current workspace sessions and global sessions across all directories.",
+        ));
+        return lines;
+    };
+
+    let liveness_style = if sess.state == SessionLiveness::Live {
+        theme.live_style()
+    } else {
+        theme.muted_style()
+    };
+
+    lines.push(Line::from(vec![
+        Span::styled("Session ID:   ", theme.muted_style()),
+        Span::styled(sess.session_id.clone(), theme.primary_accent_style()),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Status:       ", theme.muted_style()),
+        Span::styled(format!("[{}]", sess.state.badge()), liveness_style),
+        Span::raw("  Provider: "),
+        Span::styled(
+            sess.provider.to_ascii_uppercase(),
+            theme.provider_style(&sess.provider),
+        ),
+        Span::raw(format!("  Updated: {}", sess.updated_at)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Target:       ", theme.muted_style()),
+        Span::raw(format!(
+            "{}  (branch: {})",
+            sess.target_label,
+            sess.branch.as_deref().unwrap_or("-")
+        )),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled("Directory:    ", theme.muted_style()),
+        Span::raw(sess.directory.display().to_string()),
+    ]));
+
+    if sess.state == SessionLiveness::Live {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "── Live Tmux Runtime ──",
+            theme.live_style(),
+        )));
+        lines.push(Line::from(format!(
+            "  Tmux Pane:  {}",
+            sess.tmux_session.as_deref().unwrap_or("-")
+        )));
+        if let Some(ref panel) = sess.tmux_panel_session {
+            lines.push(Line::from(format!("  Panel:      {panel}")));
+        }
+        lines.push(Line::from(format!(
+            "  Role:       {}  |  Profile: {}  |  Model: {} ({})",
+            sess.role.as_deref().unwrap_or("worker"),
+            sess.profile.as_deref().unwrap_or("trusted"),
+            sess.model.as_deref().unwrap_or("default"),
+            sess.effort.as_deref().unwrap_or("default")
+        )));
+    }
+
+    if let Some(ref tp) = sess.transcript_path {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("Transcript:   ", theme.muted_style()),
+            Span::raw(tp.display().to_string()),
+        ]));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "── Prompt / Summary ──",
+        theme.primary_accent_style(),
+    )));
+    lines.push(Line::from(format!("  {}", sanitize_no_emoji(&sess.title))));
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "── Session Actions ──",
+        theme.primary_accent_style(),
+    )));
+    lines.push(Line::from(
+        "  [Enter] Resume Session ID in tmux (or Attach if LIVE)",
+    ));
+    lines.push(Line::from(
+        "  [o]     Open Launch Configurator pre-filled with this Session ID",
+    ));
+    lines.push(Line::from(
+        "  [y]     Copy full Session ID to system clipboard",
+    ));
+    lines.push(Line::from(
+        "  [x]     End live tmux session (confirmation modal; never deletes history)",
+    ));
+    lines.push(Line::from(
+        "  [g]     Toggle Workspace vs Global session scope",
+    ));
+    lines
+}
+
+fn build_tasks_and_verifier_lines<'a>(state: &'a AppState, theme: &Theme) -> Vec<Line<'a>> {
+    let mut lines = Vec::new();
+
+    // Section 1: Verifier Gate Status & Stream (surfaced prominently when active or completed)
     let selected_pillar = state
         .selected_pillar()
         .map(|p| p.name.as_str())
         .unwrap_or("none");
-
     lines.push(Line::from(vec![
-        Span::styled("Hydrogen Deterministic Verifier ", palette.accent_style()),
         Span::styled(
-            format!("(selected pillar: {selected_pillar})"),
-            palette.muted_style(),
+            "── Deterministic Verifier Gate ",
+            theme.primary_accent_style(),
+        ),
+        Span::styled(
+            format!("(pillar: {selected_pillar} · [c] Check · [v] Full Verify) ──"),
+            theme.muted_style(),
         ),
     ]));
-    lines.push(Line::from(
-        "Controls: [c] Execute Stage (cargo check-<pillar> + test-<pillar>)  |  [v] Full Verify (+ layering, budgets, git diff --check)",
-    ));
-    lines.push(Line::from(""));
 
     if let Some(run_id) = state.verifier.active_run_id {
         let spinner = ["|", "/", "-", "\\"][(state.tick_count as usize) % 4];
         lines.push(Line::from(Span::styled(
             format!(
-                "[{spinner}] Verifier run #{run_id} in progress: pillar={} stage={}",
+                "  [{spinner}] Running verifier #{run_id}: pillar={} stage={}",
                 state.verifier.pillar.as_deref().unwrap_or("?"),
                 state
                     .verifier
@@ -645,123 +1012,226 @@ fn build_verifier_lines<'a>(state: &'a AppState, palette: &ThemePalette) -> Vec<
                     .map(|s| s.as_str())
                     .unwrap_or("verify")
             ),
-            palette.warn_style(),
+            theme.warn_style(),
         )));
-        lines.push(Line::from(""));
-    }
-
-    if let Some(ref summary) = state.verifier.last_summary {
-        let badge_style = if summary.accepted {
-            palette.ok_style()
-        } else {
-            palette.err_style()
-        };
-        let status_word = if summary.accepted {
-            "ACCEPTED (EXIT 0)"
+    } else if let Some(ref summary) = state.verifier.last_summary {
+        let (word, st) = if summary.accepted {
+            ("ACCEPTED (EXIT 0)", theme.ok_style())
         } else if summary.exit_code == 1 {
-            "GATE REJECTED (EXIT 1)"
+            ("GATE REJECTED (EXIT 1)", theme.err_style())
         } else {
-            "INFRA/CONFIG ERROR (EXIT 2)"
+            ("INFRA/CONFIG ERROR (EXIT 2)", theme.err_style())
         };
         lines.push(Line::from(vec![
-            Span::styled("Last Gate Verdict: ", palette.muted_style()),
-            Span::styled(status_word, badge_style),
-            Span::raw(format!(
-                "  pillar={}  stage={}  worktree={}",
-                summary.pillar, summary.stage, summary.worktree
-            )),
+            Span::raw("  Verdict: "),
+            Span::styled(word, st),
+            Span::raw(format!("  pillar={} stage={}", summary.pillar, summary.stage)),
         ]));
-        if let Some(ref err) = summary.error {
-            lines.push(Line::from(Span::styled(
-                format!("Error: {err}"),
-                palette.err_style(),
-            )));
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "-- Gate Step Breakdown --",
-            palette.accent_style(),
-        )));
         for step in &summary.steps {
             let passed = step.exit_code == Some(0);
-            let step_style = if passed {
-                palette.ok_style()
-            } else {
-                palette.err_style()
-            };
-            let code_label = step
-                .exit_code
-                .map(|c| format!("exit={c}"))
-                .unwrap_or_else(|| "exit=err".to_string());
             lines.push(Line::from(vec![
                 Span::styled(
-                    if passed { "  [PASS] " } else { "  [FAIL] " },
-                    step_style,
+                    if passed { "    [PASS] " } else { "    [FAIL] " },
+                    if passed {
+                        theme.ok_style()
+                    } else {
+                        theme.err_style()
+                    },
                 ),
                 Span::raw(format!(
-                    "{:<24} ({}, {:.2}s)  cmd: {}",
+                    "{:<22} ({:.2}s) :: {}",
                     step.name,
-                    code_label,
                     step.wall_seconds,
                     step.argv.join(" ")
                 )),
             ]));
             if !passed {
-                for err_line in step.stderr_tail.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+                for err_line in step
+                    .stderr_tail
+                    .lines()
+                    .rev()
+                    .take(4)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                {
                     lines.push(Line::from(Span::styled(
-                        format!("         {err_line}"),
-                        palette.muted_style(),
+                        format!("           {}", sanitize_no_emoji(err_line)),
+                        theme.muted_style(),
                     )));
                 }
+            }
+        }
+    } else {
+        lines.push(Line::from(Span::styled(
+            "  Gate idle. Press [c] for execute stage or [v] for full verify stage.",
+            theme.muted_style(),
+        )));
+    }
+
+    for log_line in state.verifier.log_lines.iter().rev().take(8).rev() {
+        lines.push(Line::from(format!("  {}", sanitize_no_emoji(log_line))));
+    }
+    lines.push(Line::from(""));
+
+    // Section 2: Selected Task Details
+    if let Some(task) = state.selected_task() {
+        lines.push(Line::from(Span::styled(
+            format!("── Task Detail: {} ──", task.task_id),
+            theme.primary_accent_style(),
+        )));
+        lines.push(Line::from(format!(
+            "  Status: {}  |  Stage: {}  |  Seam: {}  |  Lead: {}",
+            task.status, task.stage, task.seam, task.lead
+        )));
+        if !task.objective.is_empty() {
+            lines.push(Line::from(format!(
+                "  Objective: {}",
+                sanitize_no_emoji(&task.objective)
+            )));
+        }
+        for r in &task.roles {
+            lines.push(Line::from(vec![
+                Span::raw(format!("    · {:<11} ", r.role)),
+                Span::styled(
+                    format!("{:<7} ", r.provider.to_ascii_uppercase()),
+                    theme.provider_style(&r.provider),
+                ),
+                Span::raw(format!("state={} commits={}", r.state, r.commits.len())),
+            ]));
+            if !r.summary.is_empty() {
+                lines.push(Line::from(format!(
+                    "      {}",
+                    sanitize_no_emoji(&r.summary)
+                )));
+            }
+            for b in &r.blockers {
+                lines.push(Line::from(Span::styled(
+                    format!("      blocker: {}", sanitize_no_emoji(b)),
+                    theme.err_style(),
+                )));
             }
         }
         lines.push(Line::from(""));
     }
 
+    // Section 3: Orchestrator Snapshot
     lines.push(Line::from(Span::styled(
-        "-- Live Verifier Stream --",
-        palette.accent_style(),
+        "── Orchestrator Snapshot (.orchestrator/snapshot.md) ──",
+        theme.primary_accent_style(),
     )));
-    if state.verifier.log_lines.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "No verifier runs triggered in this session yet. Press [c] or [v] to execute.",
-            palette.muted_style(),
-        )));
-    } else {
-        for l in &state.verifier.log_lines {
-            lines.push(Line::from(l.clone()));
+    if let Some(snap) = state.orchestrator_snapshot_for_selection() {
+        for raw_line in snap.lines().take(36) {
+            lines.push(Line::from(sanitize_no_emoji(raw_line)));
         }
+    } else {
+        lines.push(Line::from(Span::styled(
+            "  No .orchestrator/snapshot.md recorded for this workspace yet.",
+            theme.muted_style(),
+        )));
     }
-
     lines
 }
 
-fn draw_status_bar(frame: &mut Frame, state: &AppState, palette: &ThemePalette, area: Rect) {
+fn draw_footer_bars(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let mode_tag = format!(" {} ", state.mode.label());
-    let hints = " /:Filter  1-3:Tabs  c:Check  v:Verify  d:Dispatch  t:Theme  Enter/o:Tmux  F1/?:Help  q:Quit ";
-    let avail_for_msg = (area.width as usize)
-        .saturating_sub(mode_tag.chars().count())
-        .saturating_sub(4);
 
-    let msg_and_hints = if avail_for_msg > hints.chars().count() + 20 {
-        let msg_budget = avail_for_msg - hints.chars().count();
-        format!(
-            " {} {}",
-            pad_or_truncate(&state.status_banner, msg_budget),
-            hints
-        )
-    } else {
-        format!(" {}", pad_or_truncate(&state.status_banner, avail_for_msg))
+    let clean_banner = sanitize_no_emoji(&state.status_banner);
+
+    if area.height == 1 {
+        let line = Line::from(vec![
+            Span::styled(format!(" {} ", state.mode.label()), theme.tab_active_style()),
+            Span::styled(
+                format!(
+                    " {}",
+                    pad_or_truncate(
+                        &clean_banner,
+                        area.width.saturating_sub(10) as usize
+                    )
+                ),
+                theme.elevated_style(),
+            ),
+        ]);
+        frame.render_widget(Paragraph::new(line).style(theme.elevated_style()), area);
+        return;
+    }
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(area);
+
+    // Row 0: Status / Toast bar
+    let status_line = Line::from(vec![
+        Span::styled(format!(" {} ", state.mode.label()), theme.tab_active_style()),
+        Span::styled(
+            format!(
+                " {}",
+                pad_or_truncate(&clean_banner, rows[0].width.saturating_sub(10) as usize)
+            ),
+            theme.elevated_style(),
+        ),
+    ]);
+    frame.render_widget(
+        Paragraph::new(status_line).style(theme.elevated_style()),
+        rows[0],
+    );
+
+    // Row 1: Context-sensitive highlighted key-caps bar
+    let bindings: &[(&str, &str)] = match state.active_tab {
+        DetailTab::Pillars | DetailTab::Repos => &[
+            ("Enter", "Configure Launch"),
+            ("a", "Quick Attach"),
+            ("/", "Filter"),
+            ("y", "Copy Session ID"),
+            ("c/v", "Gate"),
+            ("d", "Dispatch"),
+            ("r", "Refresh"),
+            ("?", "Help"),
+            ("q", "Quit"),
+        ],
+        DetailTab::Sessions => &[
+            ("Enter", "Resume/Attach"),
+            ("o", "Configure Launch"),
+            ("y", "Copy Session ID"),
+            ("x", "End Live"),
+            ("g", "Scope"),
+            ("/", "Filter"),
+            ("r", "Refresh"),
+            ("?", "Help"),
+            ("q", "Quit"),
+        ],
+        DetailTab::Tasks => &[
+            ("d", "Dispatch"),
+            ("c", "Check"),
+            ("v", "Verify"),
+            ("Enter", "Configure Launch"),
+            ("/", "Filter"),
+            ("[/]", "Scroll"),
+            ("r", "Refresh"),
+            ("?", "Help"),
+            ("q", "Quit"),
+        ],
     };
 
-    let line = Line::from(vec![
-        Span::styled(mode_tag, palette.header_style()),
-        Span::styled(msg_and_hints, palette.status_bar_style()),
-    ]);
-    frame.render_widget(Paragraph::new(line).style(palette.status_bar_style()), area);
+    let mut key_spans: Vec<Span> = vec![Span::raw(" ")];
+    let mut used = 1usize;
+    for &(key, desc) in bindings {
+        let needed = key.len() + desc.len() + 5;
+        if used + needed > rows[1].width as usize {
+            break;
+        }
+        key_spans.push(Span::styled(format!(" {key} "), theme.key_cap_style()));
+        key_spans.push(Span::styled(format!(" {desc}  "), theme.surface_style()));
+        used += needed;
+    }
+
+    frame.render_widget(
+        Paragraph::new(Line::from(key_spans)).style(theme.surface_style()),
+        rows[1],
+    );
 }
 
 fn draw_active_modal(
@@ -769,12 +1239,17 @@ fn draw_active_modal(
     state: &AppState,
     geom: &mut FrameGeometry,
     palette: &ThemePalette,
+    theme: &Theme,
     viewport: Rect,
 ) {
     match state.mode {
-        InputMode::Composer => draw_composer_modal(frame, state, geom, palette, viewport),
-        InputMode::ThemePicker => draw_theme_modal(frame, state, geom, palette, viewport),
-        InputMode::Help => draw_help_modal(frame, state, geom, palette, viewport),
+        InputMode::LaunchModal => draw_launch_modal(frame, state, geom, theme, viewport),
+        InputMode::ConfirmKillSession => {
+            draw_confirm_kill_modal(frame, state, geom, theme, viewport)
+        }
+        InputMode::Composer => draw_composer_modal(frame, state, geom, theme, viewport),
+        InputMode::ThemePicker => draw_theme_modal(frame, state, geom, palette, theme, viewport),
+        InputMode::Help => draw_help_modal(frame, state, geom, theme, viewport),
         InputMode::Normal | InputMode::Filter => {}
     }
 }
@@ -789,11 +1264,406 @@ fn centered_modal_rect(viewport: Rect, pct_w: u16, pct_h: u16, min_w: u16, min_h
     Rect::new(x, y, w, h).intersection(viewport)
 }
 
+fn draw_launch_modal(
+    frame: &mut Frame,
+    state: &AppState,
+    geom: &mut FrameGeometry,
+    theme: &Theme,
+    viewport: Rect,
+) {
+    let modal = centered_modal_rect(viewport, 82, 82, 56, 16);
+    geom.modal = Some(modal);
+    if modal.width == 0 || modal.height == 0 {
+        return;
+    }
+    frame.render_widget(Clear, modal);
+
+    if modal.width < 20 || modal.height < 6 {
+        frame.render_widget(
+            Paragraph::new(truncate_chars(
+                "Launch Modal (Enter/Esc)",
+                modal.width as usize,
+            ))
+            .style(theme.selected_style()),
+            modal,
+        );
+        return;
+    }
+
+    let lm = &state.launch_modal;
+    let target_title = if let Some(ref p) = lm.pillar {
+        format!(" Launch & Session Configurator :: {}/pillar/{p} ", lm.repo_name)
+    } else {
+        format!(" Launch & Session Configurator :: {} ", lm.repo_name)
+    };
+
+    let block = Block::default()
+        .title(truncate_chars(
+            &target_title,
+            modal.width.saturating_sub(2) as usize,
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(theme.modal_border_style())
+        .style(theme.elevated_style());
+
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    if inner.width < 4 || inner.height < 4 {
+        return;
+    }
+
+    let preview_h = if inner.height >= 14 { 3 } else { 2 };
+    let banner_h = if inner.height >= 13 { 2 } else { 1 };
+    let footer_h = 1u16;
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(banner_h),
+            Constraint::Min(2),
+            Constraint::Length(preview_h.min(inner.height.saturating_sub(3))),
+            Constraint::Length(footer_h),
+        ])
+        .split(inner);
+
+    // 1. Target Summary Banner
+    let status_style = if lm.dirty_count == 0 {
+        theme.ok_style()
+    } else {
+        theme.warn_style()
+    };
+    let mut banner_lines = vec![Line::from(vec![
+        Span::styled(" Target: ", theme.muted_style()),
+        Span::styled(
+            if let Some(ref p) = lm.pillar {
+                format!("{}/pillar/{p}", lm.repo_name)
+            } else {
+                lm.repo_name.clone()
+            },
+            theme.primary_accent_style(),
+        ),
+        Span::styled("  Branch: ", theme.muted_style()),
+        Span::raw(lm.branch.clone()),
+        Span::styled("  Seam: ", theme.muted_style()),
+        Span::raw(lm.seam.clone()),
+        Span::raw("  ["),
+        Span::styled(lm.cleanliness_badge.clone(), status_style),
+        Span::raw("]"),
+    ])];
+    if banner_h >= 2 {
+        banner_lines.push(Line::from(vec![
+            Span::styled(" Path:   ", theme.muted_style()),
+            Span::raw(truncate_chars(
+                &lm.worktree_path.display().to_string(),
+                inner.width.saturating_sub(10) as usize,
+            )),
+        ]));
+    }
+    frame.render_widget(
+        Paragraph::new(banner_lines).style(theme.elevated_style()),
+        sections[0],
+    );
+
+    // 2. Interactive Form Fields
+    let visible_fields = lm.visible_fields();
+    let focused_field = lm.focused_field();
+    let mut form_lines: Vec<Line> = Vec::new();
+
+    for field in &visible_fields {
+        let is_focused = *field == focused_field;
+        let prefix = if is_focused { " > " } else { "   " };
+        let label_style = if is_focused {
+            theme.selected_style()
+        } else {
+            theme.muted_style()
+        };
+        let val_style = if is_focused {
+            theme.selected_style()
+        } else {
+            theme.elevated_style()
+        };
+
+        match field {
+            LaunchField::Mode => {
+                let mut row = vec![Span::styled(
+                    format!("{prefix}{:<22}", field.label()),
+                    label_style,
+                )];
+                for (i, opt) in lm.mode_options.iter().enumerate() {
+                    if i > 0 {
+                        row.push(Span::styled(" · ", theme.muted_style()));
+                    }
+                    if i == lm.mode_idx {
+                        row.push(Span::styled(
+                            format!("< {} >", opt.short_label()),
+                            theme.tab_active_style(),
+                        ));
+                    } else {
+                        row.push(Span::styled(opt.short_label(), theme.muted_style()));
+                    }
+                }
+                form_lines.push(Line::from(row));
+            }
+            LaunchField::LeadProvider
+            | LaunchField::ReviewerProvider
+            | LaunchField::VerifierProvider
+            | LaunchField::OrchestratorProvider => {
+                let idx = match field {
+                    LaunchField::LeadProvider => lm.lead_provider_idx,
+                    LaunchField::ReviewerProvider => lm.reviewer_provider_idx,
+                    LaunchField::VerifierProvider => lm.verifier_provider_idx,
+                    LaunchField::OrchestratorProvider => lm.orchestrator_provider_idx,
+                    _ => 0,
+                };
+                let mut row = vec![Span::styled(
+                    format!("{prefix}{:<22}", field.label()),
+                    label_style,
+                )];
+                for (i, prov) in state.providers.iter().enumerate() {
+                    if i > 0 {
+                        row.push(Span::styled(" · ", theme.muted_style()));
+                    }
+                    let selected = i == (idx % state.providers.len().max(1));
+                    if selected {
+                        row.push(Span::styled(
+                            format!("< {} ({}) >", prov.id, prov.label),
+                            theme.provider_style(&prov.id).bg(theme.selection_bg),
+                        ));
+                    } else {
+                        row.push(Span::styled(prov.id.clone(), theme.muted_style()));
+                    }
+                }
+                form_lines.push(Line::from(row));
+            }
+            LaunchField::Model => {
+                let cur_model = lm.selected_model(&state.providers);
+                let choices = lm.model_choices(&state.providers);
+                form_lines.push(Line::from(vec![
+                    Span::styled(format!("{prefix}{:<22}", field.label()), label_style),
+                    Span::styled(format!("< {cur_model} >"), val_style),
+                    Span::styled(
+                        format!("  ({}/{} models)", (lm.model_idx % choices.len().max(1)) + 1, choices.len()),
+                        theme.muted_style(),
+                    ),
+                ]));
+            }
+            LaunchField::Effort => {
+                let choices = lm.effort_choices(&state.providers);
+                let mut row = vec![Span::styled(
+                    format!("{prefix}{:<22}", field.label()),
+                    label_style,
+                )];
+                for (i, eff) in choices.iter().enumerate() {
+                    if i > 0 {
+                        row.push(Span::styled(" · ", theme.muted_style()));
+                    }
+                    if i == (lm.effort_idx % choices.len().max(1)) {
+                        row.push(Span::styled(format!("< {eff} >"), val_style));
+                    } else {
+                        row.push(Span::styled(eff.clone(), theme.muted_style()));
+                    }
+                }
+                form_lines.push(Line::from(row));
+            }
+            LaunchField::Profile => {
+                let cur_prof = lm.selected_profile();
+                let mut row = vec![Span::styled(
+                    format!("{prefix}{:<22}", field.label()),
+                    label_style,
+                )];
+                for (i, &prof) in PERMISSION_PROFILES.iter().enumerate() {
+                    if i > 0 {
+                        row.push(Span::styled(" · ", theme.muted_style()));
+                    }
+                    if i == (lm.profile_idx % PERMISSION_PROFILES.len()) {
+                        row.push(Span::styled(format!("< {prof} >"), val_style));
+                    } else {
+                        row.push(Span::styled(prof, theme.muted_style()));
+                    }
+                }
+                form_lines.push(Line::from(row));
+
+                if let Some(prov) = lm.lead_provider(&state.providers) {
+                    let explain = prov.profile_explanation(cur_prof);
+                    form_lines.push(Line::from(Span::styled(
+                        format!(
+                            "                         {}",
+                            truncate_chars(&explain, inner.width.saturating_sub(26) as usize)
+                        ),
+                        theme.muted_style(),
+                    )));
+                }
+            }
+            LaunchField::Continuity => {
+                let cur = lm.selected_continuity().display_label();
+                let total_saved = lm.continuity_options.len().saturating_sub(2);
+                form_lines.push(Line::from(vec![
+                    Span::styled(format!("{prefix}{:<22}", field.label()), label_style),
+                    Span::styled(
+                        format!(
+                            "< {} >",
+                            truncate_chars(&cur, inner.width.saturating_sub(30) as usize)
+                        ),
+                        val_style,
+                    ),
+                ]));
+                if total_saved > 0 && inner.height >= 17 {
+                    for choice in lm.continuity_options.iter().skip(2).take(3) {
+                        if let ContinuityChoice::SavedSession(rec) = choice {
+                            let is_picked = matches!(
+                                lm.selected_continuity(),
+                                ContinuityChoice::SavedSession(sel) if sel.session_id == rec.session_id
+                            );
+                            let marker = if is_picked { "   * " } else { "     " };
+                            form_lines.push(Line::from(vec![
+                                Span::styled(marker, theme.primary_accent_style()),
+                                Span::styled(
+                                    format!("[{}] ", rec.provider.to_ascii_uppercase()),
+                                    theme.provider_style(&rec.provider),
+                                ),
+                                Span::styled(
+                                    format!("sid:{}  ", rec.short_sid()),
+                                    theme.elevated_style(),
+                                ),
+                                Span::styled(
+                                    truncate_chars(
+                                        &format!("{}  {}", rec.updated_at, sanitize_no_emoji(&rec.title)),
+                                        inner.width.saturating_sub(34) as usize,
+                                    ),
+                                    theme.muted_style(),
+                                ),
+                            ]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Scroll form lines if terminal height is compact (e.g. 60x18)
+    let form_h = sections[1].height as usize;
+    let form_scroll = if lm.focused_field_pos >= form_h && form_lines.len() > form_h {
+        (lm.focused_field_pos + 1 - form_h).min(form_lines.len().saturating_sub(form_h)) as u16
+    } else {
+        0
+    };
+    frame.render_widget(
+        Paragraph::new(form_lines)
+            .style(theme.elevated_style())
+            .scroll((form_scroll, 0)),
+        sections[1],
+    );
+
+    // 3. Live Command Preview Box
+    let cmd_preview = lm.build_command_preview(&state.providers);
+    if sections[2].height >= 3 {
+        let preview_block = Block::default()
+            .title(if lm.detached {
+                " Live Command Preview (Detached: --no-attach) "
+            } else {
+                " Live Command Preview (Foreground Attach) "
+            })
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(theme.border_muted_style())
+            .style(theme.surface_style());
+        let p_inner = preview_block.inner(sections[2]);
+        frame.render_widget(preview_block, sections[2]);
+        frame.render_widget(
+            Paragraph::new(truncate_chars(&cmd_preview, p_inner.width as usize))
+                .style(theme.primary_accent_style()),
+            p_inner,
+        );
+    } else if sections[2].height > 0 {
+        frame.render_widget(
+            Paragraph::new(truncate_chars(
+                &format!(" CMD > {cmd_preview}"),
+                sections[2].width as usize,
+            ))
+            .style(theme.primary_accent_style()),
+            sections[2],
+        );
+    }
+
+    // 4. Modal Footer Hints
+    if sections[3].height > 0 {
+        let hint =
+            " Up/Down/Tab: Field  ·  Left/Right/h/l: Change  ·  d: Detached  ·  Enter: Launch  ·  Esc: Cancel ";
+        frame.render_widget(
+            Paragraph::new(truncate_chars(hint, sections[3].width as usize))
+                .style(theme.selected_style()),
+            sections[3],
+        );
+    }
+}
+
+fn draw_confirm_kill_modal(
+    frame: &mut Frame,
+    state: &AppState,
+    geom: &mut FrameGeometry,
+    theme: &Theme,
+    viewport: Rect,
+) {
+    let modal = centered_modal_rect(viewport, 60, 36, 44, 8);
+    geom.modal = Some(modal);
+    if modal.width == 0 || modal.height == 0 {
+        return;
+    }
+    frame.render_widget(Clear, modal);
+
+    if modal.width < 16 || modal.height < 5 {
+        frame.render_widget(
+            Paragraph::new(truncate_chars("End tmux? (y/n)", modal.width as usize))
+                .style(theme.warn_style()),
+            modal,
+        );
+        return;
+    }
+
+    let block = Block::default()
+        .title(" Confirm End Live Tmux Session ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(theme.warn_style())
+        .style(theme.elevated_style());
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+
+    let ck = &state.confirm_kill;
+    let lines = vec![
+        Line::from(format!(" End live tmux session '{}'?", ck.tmux_session)),
+        Line::from(format!(
+            " Provider: {}  |  Target: {}",
+            ck.provider.to_ascii_uppercase(),
+            ck.target_label
+        )),
+        Line::from(Span::styled(
+            format!(
+                " Saved transcript history for Session ID '{}' will NOT be deleted.",
+                ck.session_id
+            ),
+            theme.ok_style(),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            " [Enter / y] End Live Session    [Esc / n] Keep Running ",
+            theme.selected_style(),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(theme.elevated_style())
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
 fn draw_composer_modal(
     frame: &mut Frame,
     state: &AppState,
     geom: &mut FrameGeometry,
-    palette: &ThemePalette,
+    theme: &Theme,
     viewport: Rect,
 ) {
     let modal = centered_modal_rect(viewport, 76, 68, 24, 8);
@@ -806,7 +1676,7 @@ fn draw_composer_modal(
     if modal.width < 8 || modal.height < 5 {
         frame.render_widget(
             Paragraph::new(truncate_chars("Composer (Ctrl+S/Esc)", modal.width as usize))
-                .style(palette.selected_row_style()),
+                .style(theme.selected_style()),
             modal,
         );
         return;
@@ -816,8 +1686,8 @@ fn draw_composer_modal(
         .title(" Task Dispatch Composer (agent-workspaces dispatch) ")
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
-        .border_style(palette.active_border_style())
-        .style(palette.base_style());
+        .border_style(theme.modal_border_style())
+        .style(theme.elevated_style());
 
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
@@ -874,7 +1744,7 @@ fn draw_composer_modal(
         )),
     ];
     frame.render_widget(
-        Paragraph::new(meta_lines).style(palette.muted_style()),
+        Paragraph::new(meta_lines).style(theme.muted_style()),
         chunks[0],
     );
 
@@ -883,11 +1753,10 @@ fn draw_composer_modal(
     }
 
     if chunks[2].height > 0 {
-        let footer =
-            "Ctrl+S: Dispatch  |  Ctrl+Z/Ctrl+U: Undo  |  Ctrl+R: Redo  |  Esc: Cancel";
+        let footer = "Ctrl+S: Dispatch  |  Ctrl+Z/Ctrl+U: Undo  |  Ctrl+R: Redo  |  Esc: Cancel";
         frame.render_widget(
             Paragraph::new(truncate_chars(footer, chunks[2].width as usize))
-                .style(palette.status_bar_style()),
+                .style(theme.selected_style()),
             chunks[2],
         );
     }
@@ -898,6 +1767,7 @@ fn draw_theme_modal(
     state: &AppState,
     geom: &mut FrameGeometry,
     palette: &ThemePalette,
+    theme: &Theme,
     viewport: Rect,
 ) {
     let modal = centered_modal_rect(viewport, 62, 72, 22, 7);
@@ -913,7 +1783,7 @@ fn draw_theme_modal(
                 &format!("Theme: {}", palette.name),
                 modal.width as usize,
             ))
-            .style(palette.selected_row_style()),
+            .style(theme.selected_style()),
             modal,
         );
         return;
@@ -927,8 +1797,8 @@ fn draw_theme_modal(
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
-        .border_style(palette.active_border_style())
-        .style(palette.base_style());
+        .border_style(theme.modal_border_style())
+        .style(theme.elevated_style());
 
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
@@ -941,10 +1811,10 @@ fn draw_theme_modal(
         .constraints([Constraint::Length(1), Constraint::Min(1)])
         .split(inner);
 
-    let query_line = format!("Filter: {}_", state.theme_query);
+    let query_line = format!("Filter: {}_", sanitize_no_emoji(&state.theme_query));
     frame.render_widget(
         Paragraph::new(truncate_chars(&query_line, chunks[0].width as usize))
-            .style(palette.accent_style()),
+            .style(theme.primary_accent_style()),
         chunks[0],
     );
 
@@ -953,11 +1823,7 @@ fn draw_theme_modal(
     }
 
     let visible_rows = chunks[1].height as usize;
-    let offset = if state.theme_selected_pos >= visible_rows {
-        state.theme_selected_pos + 1 - visible_rows
-    } else {
-        0
-    };
+    let offset = scroll_window_offset(state.theme_selected_pos, visible_rows);
 
     let mut items = Vec::with_capacity(visible_rows);
     for (vis_idx, m) in state
@@ -971,9 +1837,9 @@ fn draw_theme_modal(
         let selected = vis_idx == state.theme_selected_pos;
         let marker = if selected { "> " } else { "  " };
         let row_style = if selected {
-            palette.selected_row_style()
+            theme.selected_style()
         } else {
-            palette.base_style()
+            theme.elevated_style()
         };
         let label = format!("{marker}{:<18} ({:<5}) ", t.name, t.mode.as_str());
         let spans = vec![
@@ -993,7 +1859,7 @@ fn draw_help_modal(
     frame: &mut Frame,
     state: &AppState,
     geom: &mut FrameGeometry,
-    palette: &ThemePalette,
+    theme: &Theme,
     viewport: Rect,
 ) {
     let modal = centered_modal_rect(viewport, 82, 80, 24, 6);
@@ -1006,7 +1872,7 @@ fn draw_help_modal(
     if modal.width < 8 || modal.height < 4 {
         frame.render_widget(
             Paragraph::new(truncate_chars("Help (Esc/F1)", modal.width as usize))
-                .style(palette.selected_row_style()),
+                .style(theme.selected_style()),
             modal,
         );
         return;
@@ -1020,8 +1886,8 @@ fn draw_help_modal(
         ))
         .borders(Borders::ALL)
         .border_type(BorderType::Double)
-        .border_style(palette.active_border_style())
-        .style(palette.base_style());
+        .border_style(theme.modal_border_style())
+        .style(theme.elevated_style());
 
     let inner = block.inner(modal);
     frame.render_widget(block, modal);
@@ -1035,18 +1901,18 @@ fn draw_help_modal(
             "{:<10} {:<14} {:<12} DESCRIPTION",
             "MODE", "CATEGORY", "KEY"
         ),
-        palette.accent_style(),
+        theme.primary_accent_style(),
     )));
     lines.push(Line::from(Span::styled(
-        "-".repeat(inner.width as usize),
-        palette.muted_style(),
+        "─".repeat(inner.width as usize),
+        theme.muted_style(),
     )));
 
     for r in rows {
         lines.push(Line::from(vec![
-            Span::styled(format!("{:<10} ", r.mode), palette.muted_style()),
+            Span::styled(format!("{:<10} ", r.mode), theme.muted_style()),
             Span::raw(format!("{:<14} ", r.category)),
-            Span::styled(format!("{:<12} ", r.key), palette.accent_style()),
+            Span::styled(format!("{:<12} ", r.key), theme.primary_accent_style()),
             Span::raw(r.description),
         ]));
     }
@@ -1055,9 +1921,19 @@ fn draw_help_modal(
     let clamped_scroll = state.help_scroll.min(max_scroll);
 
     let paragraph = Paragraph::new(lines)
-        .style(palette.base_style())
+        .style(theme.elevated_style())
         .scroll((clamped_scroll, 0));
     frame.render_widget(paragraph, inner);
+}
+
+fn scroll_window_offset(selected_pos: usize, visible_rows: usize) -> usize {
+    if visible_rows == 0 {
+        0
+    } else if selected_pos >= visible_rows {
+        selected_pos + 1 - visible_rows
+    } else {
+        0
+    }
 }
 
 pub fn truncate_chars(input: &str, max_chars: usize) -> String {

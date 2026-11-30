@@ -1,7 +1,9 @@
 pub mod action;
 pub mod discovery;
 pub mod keymap;
+pub mod providers;
 pub mod runtime;
+pub mod sessions;
 pub mod state;
 pub mod theme;
 pub mod ui;

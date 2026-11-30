@@ -7,6 +7,11 @@ use std::process::Command;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::providers::{discover_providers, load_tui_prefs, save_tui_prefs, TuiPrefs};
+use crate::sessions::{
+    build_unified_sessions, parse_sessions_list_json, query_tmux_live_state, scan_saved_sessions,
+    SessionRecord, SessionScanRoots,
+};
 use crate::state::{
     default_hydrogen_pillars, AgentSlotSummary, CoordinationTaskEntry, McpServerSpec, PillarEntry,
     RepoEntry, RoleStatusSummary, WorkspaceSnapshot, WorktreeSetEntry, HYDROGEN_PILLAR_NAMES,
@@ -55,7 +60,10 @@ pub fn locate_ai_workflows_root() -> Option<PathBuf> {
     if let Ok(manifest_dir) = env::var("CARGO_MANIFEST_DIR") {
         let candidate = PathBuf::from(manifest_dir);
         if let Some(root) = candidate.parent().and_then(Path::parent) {
-            if root.join("examples/verifiers/hydrogen_pillar_verifier.py").is_file() {
+            if root
+                .join("examples/verifiers/hydrogen_pillar_verifier.py")
+                .is_file()
+            {
                 return Some(root.to_path_buf());
             }
         }
@@ -75,7 +83,10 @@ pub fn locate_ai_workflows_root() -> Option<PathBuf> {
         let mut dirs: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
-            .filter(|p| p.join("examples/verifiers/hydrogen_pillar_verifier.py").is_file())
+            .filter(|p| {
+                p.join("examples/verifiers/hydrogen_pillar_verifier.py")
+                    .is_file()
+            })
             .collect();
         dirs.sort();
         if let Some(last) = dirs.pop() {
@@ -140,26 +151,6 @@ fn git_worktree_count(path: &Path) -> usize {
         .max(1)
 }
 
-fn query_tmux_live_counts() -> HashMap<String, usize> {
-    let mut map = HashMap::new();
-    let Ok(out) = Command::new("tmux")
-        .args(["list-sessions", "-F", "#{@aw_workspace_id}"])
-        .output()
-    else {
-        return map;
-    };
-    if !out.status.success() {
-        return map;
-    }
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let wid = line.trim();
-        if !wid.is_empty() {
-            *map.entry(wid.to_string()).or_insert(0) += 1;
-        }
-    }
-    map
-}
-
 #[derive(Debug, Deserialize, Default)]
 struct RawRepoOverlay {
     #[serde(default)]
@@ -208,11 +199,11 @@ fn load_repo_overlay_for(
     let mut candidates = vec![cfg_home.join("repos").join(format!("{repo_name}.json"))];
     if let Some(root) = aw_root {
         candidates.push(root.join("config/repos").join(format!("{repo_name}.json")));
-        // Also allow loading the canonical 9-pillar Hydrogen overlay if no repo-named overlay exists
         if let Ok(entries) = fs::read_dir(root.join("config/repos")) {
             for e in entries.flatten() {
                 let p = e.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("json") && !candidates.contains(&p)
+                if p.extension().and_then(|s| s.to_str()) == Some("json")
+                    && !candidates.contains(&p)
                 {
                     candidates.push(p);
                 }
@@ -235,6 +226,7 @@ pub fn discover_workspace_snapshot(
     explicit_repo: Option<PathBuf>,
     _explicit_pillar: Option<String>,
 ) -> WorkspaceSnapshot {
+    let home = home_dir();
     let cfg_home = config_home();
     let d_home = data_home();
     let aw_root = locate_ai_workflows_root();
@@ -249,8 +241,15 @@ pub fn discover_workspace_snapshot(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let default_lead_role = read_default_lead_role(&cfg_home, aw_root.as_deref());
-    let live_counts = query_tmux_live_counts();
+    let providers = discover_providers(&cfg_home, aw_root.as_deref(), &home);
+    let tui_prefs = load_tui_prefs(&cfg_home);
+    let default_lead_role = tui_prefs
+        .last_provider
+        .clone()
+        .or_else(|| providers.first().map(|p| p.id.clone()))
+        .unwrap_or_else(|| read_default_lead_role(&cfg_home, aw_root.as_deref()));
+
+    let tmux_live = query_tmux_live_state();
 
     let mut repo_paths: Vec<PathBuf> = Vec::new();
     if let Some(ref exp) = explicit_repo {
@@ -281,7 +280,7 @@ pub fn discover_workspace_snapshot(
     }
 
     let (worktree_sets_raw, tasks, snapshots_by_workspace) =
-        load_data_home_state(&d_home, &live_counts);
+        load_data_home_state(&d_home, &tmux_live.live_counts_by_wid);
 
     let mut active_tasks_by_wid: HashMap<String, usize> = HashMap::new();
     for t in &tasks {
@@ -289,7 +288,9 @@ pub fn discover_workspace_snapshot(
             t.status.as_str(),
             "completed" | "ready_for_pr" | "draft_pr"
         ) {
-            *active_tasks_by_wid.entry(t.workspace_id.clone()).or_insert(0) += 1;
+            *active_tasks_by_wid
+                .entry(t.workspace_id.clone())
+                .or_insert(0) += 1;
         }
     }
 
@@ -346,7 +347,7 @@ pub fn discover_workspace_snapshot(
             &repo_path,
             &repo_hash,
             overlay_opt.as_ref(),
-            &live_counts,
+            &tmux_live.live_counts_by_wid,
             &active_tasks_by_wid,
             &default_lead_role,
         );
@@ -354,17 +355,72 @@ pub fn discover_workspace_snapshot(
         worktree_sets.append(&mut matching_sets);
     }
 
+    // Native Rust <10ms Session ID scanner across agy, claude, codex, grok + optional CLI enrichment
+    let mut known_dirs: Vec<PathBuf> = repositories.iter().map(|r| r.local_path.clone()).collect();
+    for p in &pillars {
+        if !known_dirs.contains(&p.checkout_path) {
+            known_dirs.push(p.checkout_path.clone());
+        }
+    }
+    let scan_roots = SessionScanRoots::from_home(&home);
+    let native_saved = scan_saved_sessions(&scan_roots, &known_dirs, 40);
+    let cli_saved = maybe_query_cli_sessions(aw_root.as_deref(), &home, &scan_roots);
+    let sessions = build_unified_sessions(
+        &tmux_live,
+        native_saved,
+        cli_saved,
+        &repositories,
+        &pillars,
+    );
+
     WorkspaceSnapshot {
         repositories,
         pillars,
         worktree_sets,
         tasks,
+        sessions,
+        providers,
+        tui_prefs,
+        live_panel_by_wid: tmux_live.panel_sessions_by_wid,
         snapshots_by_workspace,
         verifier_script,
         repo_config_path: resolved_config_path,
         saved_theme,
         default_lead_role,
     }
+}
+
+fn maybe_query_cli_sessions(
+    aw_root: Option<&Path>,
+    home: &Path,
+    roots: &SessionScanRoots,
+) -> Vec<SessionRecord> {
+    let force_cli = env::var("AW_TUI_CLI_SESSIONS").ok().as_deref() == Some("1");
+    let agy_unreadable = roots.agy_brain_dir.exists() && fs::read_dir(&roots.agy_brain_dir).is_err();
+    if !force_cli && !agy_unreadable {
+        return Vec::new();
+    }
+
+    let aw_bin = aw_root
+        .map(|r| r.join("bin/agent-workspaces"))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| home.join(".local/bin/agent-workspaces"));
+    if !aw_bin.is_file() {
+        return Vec::new();
+    }
+
+    let mut cmd = Command::new(&aw_bin);
+    cmd.args(["sessions-list", "--all", "--json"]);
+    if let Some(root) = aw_root {
+        cmd.env("AW_LIB", root.join("lib/core.sh"));
+    }
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_sessions_list_json(&String::from_utf8_lossy(&out.stdout))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -378,14 +434,14 @@ fn build_pillars_for_repo(
     active_tasks_by_wid: &HashMap<String, usize>,
     default_lead_role: &str,
 ) -> Vec<PillarEntry> {
-    let pillars_parent = repo_path
-        .parent()
-        .unwrap_or(repo_path)
-        .join("pillars");
+    let pillars_parent = repo_path.parent().unwrap_or(repo_path).join("pillars");
 
     let mut base_pillars = if let Some(ov) = overlay {
         let names: Vec<String> = if ov.pillars.is_empty() {
-            HYDROGEN_PILLAR_NAMES.iter().map(|s| (*s).to_string()).collect()
+            HYDROGEN_PILLAR_NAMES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
         } else {
             ov.pillars.clone()
         };
@@ -449,7 +505,8 @@ fn build_pillars_for_repo(
         p.workspace_id = format!("{repo_hash}:pillar-{}", p.name);
         p.lead_role = default_lead_role.to_string();
         if p.checkout_path.is_dir() {
-            let canon = fs::canonicalize(&p.checkout_path).unwrap_or_else(|_| p.checkout_path.clone());
+            let canon =
+                fs::canonicalize(&p.checkout_path).unwrap_or_else(|_| p.checkout_path.clone());
             p.checkout_path = canon;
             p.checkout_exists = true;
             if let Some(br) = run_git_readonly(&p.checkout_path, &["branch", "--show-current"]) {
@@ -489,7 +546,7 @@ fn read_default_lead_role(cfg_home: &Path, aw_root: Option<&Path>) -> String {
             }
         }
     }
-    "codex".to_string()
+    "agy".to_string()
 }
 
 fn read_catalog_local_repos(d_home: &Path) -> Vec<PathBuf> {
@@ -578,7 +635,11 @@ fn load_data_home_state(
         }
     }
 
-    tasks.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.task_id.cmp(&a.task_id)));
+    tasks.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.task_id.cmp(&a.task_id))
+    });
     (sets, tasks, snapshots)
 }
 
@@ -623,7 +684,7 @@ fn parse_workspace_manifest(
     let lead_role = val
         .get("lead")
         .and_then(|v| v.as_str())
-        .unwrap_or("codex")
+        .unwrap_or("agy")
         .to_string();
 
     let mut agents = Vec::new();
@@ -808,4 +869,9 @@ pub fn persist_saved_theme(theme_name: &str) -> std::io::Result<()> {
     let dir = config_home();
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("panel-theme"), format!("{theme_name}\n"))
+}
+
+pub fn persist_tui_prefs(prefs: &TuiPrefs) -> std::io::Result<()> {
+    let dir = config_home();
+    save_tui_prefs(&dir, prefs)
 }

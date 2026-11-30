@@ -17,6 +17,140 @@ impl ThemeMode {
     }
 }
 
+/// Crisp semantic color tokens derived from any active `ThemePalette`
+/// (inspired by Helix / Bottom / GitUI / Tokyo Night).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Theme {
+    pub bg_surface: Color,
+    pub bg_elevated: Color,
+    pub selection_bg: Color,
+    pub border_muted: Color,
+    pub border_focus: Color,
+    pub accent_primary: Color,
+    pub accent_agy: Color,
+    pub accent_claude: Color,
+    pub accent_codex: Color,
+    pub accent_grok: Color,
+    pub status_ok: Color,
+    pub status_warn: Color,
+    pub status_live: Color,
+    pub status_err: Color,
+    pub text_primary: Color,
+    pub text_muted: Color,
+}
+
+impl Theme {
+    pub fn surface_style(&self) -> Style {
+        Style::default().bg(self.bg_surface).fg(self.text_primary)
+    }
+
+    pub fn elevated_style(&self) -> Style {
+        Style::default().bg(self.bg_elevated).fg(self.text_primary)
+    }
+
+    pub fn border_muted_style(&self) -> Style {
+        Style::default().fg(self.border_muted).bg(self.bg_surface)
+    }
+
+    pub fn border_focus_style(&self) -> Style {
+        Style::default()
+            .fg(self.border_focus)
+            .bg(self.bg_surface)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn modal_border_style(&self) -> Style {
+        Style::default()
+            .fg(self.border_focus)
+            .bg(self.bg_elevated)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn selected_style(&self) -> Style {
+        Style::default()
+            .bg(self.selection_bg)
+            .fg(self.text_primary)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn primary_accent_style(&self) -> Style {
+        Style::default()
+            .fg(self.accent_primary)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn muted_style(&self) -> Style {
+        Style::default().fg(self.text_muted)
+    }
+
+    pub fn ok_style(&self) -> Style {
+        Style::default()
+            .fg(self.status_ok)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn warn_style(&self) -> Style {
+        Style::default()
+            .fg(self.status_warn)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn live_style(&self) -> Style {
+        Style::default()
+            .fg(self.status_live)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn err_style(&self) -> Style {
+        Style::default()
+            .fg(self.status_err)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn key_cap_style(&self) -> Style {
+        Style::default()
+            .bg(self.selection_bg)
+            .fg(self.accent_primary)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn tab_active_style(&self) -> Style {
+        Style::default()
+            .bg(self.accent_primary)
+            .fg(self.bg_surface)
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn provider_color(&self, provider: &str) -> Color {
+        let lower = provider.to_ascii_lowercase();
+        if lower.starts_with("agy") || lower.contains("antigravity") {
+            self.accent_agy
+        } else if lower.starts_with("claude") {
+            self.accent_claude
+        } else if lower.starts_with("codex") {
+            self.accent_codex
+        } else if lower.starts_with("grok") {
+            self.accent_grok
+        } else {
+            self.accent_primary
+        }
+    }
+
+    pub fn provider_style(&self, provider: &str) -> Style {
+        Style::default()
+            .fg(self.provider_color(provider))
+            .add_modifier(Modifier::BOLD)
+    }
+
+    pub fn provider_badge_style(&self, provider: &str) -> Style {
+        let c = self.provider_color(provider);
+        Style::default()
+            .fg(c)
+            .bg(self.bg_elevated)
+            .add_modifier(Modifier::BOLD)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemePalette {
     pub name: &'static str,
@@ -41,6 +175,62 @@ impl ThemePalette {
             self.selection
         } else {
             self.border
+        }
+    }
+
+    pub const fn semantic(&self) -> Theme {
+        let bg_elevated = blend_rgb(self.selection, self.bg, 45);
+        let border_muted = blend_rgb(self.effective_border(), self.fg, 80);
+        let text_muted = match self.mode {
+            ThemeMode::Dark => blend_rgb(self.fg, self.bg, 58),
+            ThemeMode::Light => blend_rgb(self.fg, self.bg, 62),
+        };
+        let (accent_agy, accent_claude, accent_codex, accent_grok) = match self.mode {
+            ThemeMode::Dark => (
+                Color::Rgb(56, 189, 248),  // cyan/sky blue
+                Color::Rgb(251, 146, 60),  // amber/peach
+                Color::Rgb(52, 211, 153),  // emerald
+                Color::Rgb(192, 132, 252), // violet
+            ),
+            ThemeMode::Light => (
+                Color::Rgb(2, 132, 199),
+                Color::Rgb(194, 65, 12),
+                Color::Rgb(5, 150, 105),
+                Color::Rgb(126, 34, 206),
+            ),
+        };
+        let (status_ok, status_warn, status_live, status_err) = match self.mode {
+            ThemeMode::Dark => (
+                Color::Rgb(115, 218, 202),
+                Color::Rgb(224, 175, 104),
+                Color::Rgb(158, 206, 106),
+                Color::Rgb(247, 118, 142),
+            ),
+            ThemeMode::Light => (
+                Color::Rgb(15, 118, 110),
+                Color::Rgb(180, 83, 9),
+                Color::Rgb(21, 128, 61),
+                Color::Rgb(190, 18, 60),
+            ),
+        };
+
+        Theme {
+            bg_surface: self.bg,
+            bg_elevated,
+            selection_bg: self.selection,
+            border_muted,
+            border_focus: self.accent,
+            accent_primary: self.accent,
+            accent_agy,
+            accent_claude,
+            accent_codex,
+            accent_grok,
+            status_ok,
+            status_warn,
+            status_live,
+            status_err,
+            text_primary: self.fg,
+            text_muted,
         }
     }
 
@@ -84,35 +274,19 @@ impl ThemePalette {
     }
 
     pub fn muted_style(&self) -> Style {
-        let muted = match self.mode {
-            ThemeMode::Dark => blend_rgb(self.fg, self.bg, 58),
-            ThemeMode::Light => blend_rgb(self.fg, self.bg, 62),
-        };
-        Style::default().fg(muted)
+        self.semantic().muted_style()
     }
 
     pub fn ok_style(&self) -> Style {
-        let color = match self.mode {
-            ThemeMode::Dark => Color::Rgb(126, 231, 135),
-            ThemeMode::Light => Color::Rgb(26, 127, 55),
-        };
-        Style::default().fg(color).add_modifier(Modifier::BOLD)
+        self.semantic().ok_style()
     }
 
     pub fn warn_style(&self) -> Style {
-        let color = match self.mode {
-            ThemeMode::Dark => Color::Rgb(242, 204, 96),
-            ThemeMode::Light => Color::Rgb(154, 103, 0),
-        };
-        Style::default().fg(color).add_modifier(Modifier::BOLD)
+        self.semantic().warn_style()
     }
 
     pub fn err_style(&self) -> Style {
-        let color = match self.mode {
-            ThemeMode::Dark => Color::Rgb(255, 123, 114),
-            ThemeMode::Light => Color::Rgb(207, 34, 46),
-        };
-        Style::default().fg(color).add_modifier(Modifier::BOLD)
+        self.semantic().err_style()
     }
 }
 
@@ -421,7 +595,9 @@ pub const DEFAULT_THEME_NAME: &str = "tokyo-night";
 
 pub fn find_theme_index(name: &str) -> Option<usize> {
     let trimmed = name.trim();
-    THEMES.iter().position(|t| t.name.eq_ignore_ascii_case(trimmed))
+    THEMES
+        .iter()
+        .position(|t| t.name.eq_ignore_ascii_case(trimmed))
 }
 
 pub fn default_theme_index() -> usize {

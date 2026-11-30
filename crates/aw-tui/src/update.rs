@@ -1,6 +1,11 @@
-use crate::action::{Action, DetailTab, Effect, InputMode, VerifierStage};
+use crate::action::{
+    Action, DetailTab, Effect, InputMode, LaunchModeOption, VerifierStage, WorkspaceLaunchSpec,
+};
+use crate::providers::PERMISSION_PROFILES;
+use crate::sessions::{paths_match_or_nested, sanitize_no_emoji, SessionLiveness, SessionRecord};
 use crate::state::{
-    AppState, TreeNodeKind, DISPATCH_DIFFICULTIES, DISPATCH_TEMPLATES,
+    AppState, ConfirmKillState, ContinuityChoice, LaunchField, RepoNodeKind, DISPATCH_DIFFICULTIES,
+    DISPATCH_TEMPLATES,
 };
 use crate::theme::THEMES;
 
@@ -21,7 +26,8 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::RefreshState => {
-            state.status_banner = "Refreshing repositories, pillars, and coordination state...".to_string();
+            state.status_banner =
+                "Refreshing pillars, sessions, repositories, and coordination state...".to_string();
             vec![Effect::LoadSnapshot {
                 explicit_repo: state.explicit_repo.clone(),
                 explicit_pillar: state.explicit_pillar.clone(),
@@ -30,10 +36,11 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
         Action::SnapshotLoaded(snapshot) => {
             let pillar_count = snapshot.pillars.len();
             let repo_count = snapshot.repositories.len();
+            let sess_count = snapshot.sessions.len();
             let task_count = snapshot.tasks.len();
             state.apply_snapshot(*snapshot);
             state.status_banner = format!(
-                "Loaded {repo_count} repo(s), {pillar_count} pillar(s), {task_count} task(s)."
+                "Loaded {repo_count} repo(s), {pillar_count} pillar(s), {sess_count} session(s), {task_count} task(s)."
             );
             Vec::new()
         }
@@ -46,15 +53,17 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
                     }
                 }
                 InputMode::Normal | InputMode::Filter => {
-                    if !state.filtered_tree.is_empty() {
-                        state.selected_pos = state.selected_pos.saturating_sub(1);
-                        state.detail_scroll = 0;
-                    }
+                    let cur = state.active_selected_pos();
+                    state.set_active_selected_pos(cur.saturating_sub(1));
+                    state.detail_scroll = 0;
                 }
                 InputMode::Help => {
                     state.help_scroll = state.help_scroll.saturating_sub(1);
                 }
-                InputMode::Composer => {}
+                InputMode::LaunchModal => {
+                    step_launch_field(state, -1);
+                }
+                InputMode::Composer | InputMode::ConfirmKillSession => {}
             }
             Vec::new()
         }
@@ -68,16 +77,17 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
                     }
                 }
                 InputMode::Normal | InputMode::Filter => {
-                    if !state.filtered_tree.is_empty() {
-                        let max_idx = state.filtered_tree.len() - 1;
-                        state.selected_pos = (state.selected_pos + 1).min(max_idx);
-                        state.detail_scroll = 0;
-                    }
+                    let cur = state.active_selected_pos();
+                    state.set_active_selected_pos(cur + 1);
+                    state.detail_scroll = 0;
                 }
                 InputMode::Help => {
                     state.help_scroll = state.help_scroll.saturating_add(1);
                 }
-                InputMode::Composer => {}
+                InputMode::LaunchModal => {
+                    step_launch_field(state, 1);
+                }
+                InputMode::Composer | InputMode::ConfirmKillSession => {}
             }
             Vec::new()
         }
@@ -91,7 +101,8 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
                     sync_preview_theme(state);
                 }
                 _ => {
-                    state.selected_pos = state.selected_pos.saturating_sub(8);
+                    let cur = state.active_selected_pos();
+                    state.set_active_selected_pos(cur.saturating_sub(8));
                     state.detail_scroll = 0;
                 }
             }
@@ -110,40 +121,38 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
                     }
                 }
                 _ => {
-                    if !state.filtered_tree.is_empty() {
-                        let max_idx = state.filtered_tree.len() - 1;
-                        state.selected_pos = (state.selected_pos + 8).min(max_idx);
-                        state.detail_scroll = 0;
-                    }
+                    let cur = state.active_selected_pos();
+                    state.set_active_selected_pos(cur + 8);
+                    state.detail_scroll = 0;
                 }
             }
             Vec::new()
         }
         Action::NavigateTop => {
-            state.selected_pos = 0;
+            state.set_active_selected_pos(0);
             state.detail_scroll = 0;
             Vec::new()
         }
         Action::NavigateBottom => {
-            if !state.filtered_tree.is_empty() {
-                state.selected_pos = state.filtered_tree.len() - 1;
+            let len = state.active_list_len();
+            if len > 0 {
+                state.set_active_selected_pos(len - 1);
                 state.detail_scroll = 0;
             }
             Vec::new()
         }
         Action::SwitchTab(tab) => {
-            state.active_tab = tab;
-            state.detail_scroll = 0;
+            state.switch_tab(tab);
             Vec::new()
         }
         Action::NextTab => {
-            state.active_tab = state.active_tab.next();
-            state.detail_scroll = 0;
+            let next = state.active_tab.next();
+            state.switch_tab(next);
             Vec::new()
         }
         Action::PrevTab => {
-            state.active_tab = state.active_tab.prev();
-            state.detail_scroll = 0;
+            let prev = state.active_tab.prev();
+            state.switch_tab(prev);
             Vec::new()
         }
         Action::ScrollDetailUp => {
@@ -167,8 +176,10 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
                 state.mode = InputMode::Normal;
             } else {
                 state.mode = InputMode::Filter;
-                state.status_banner =
-                    "Filter mode: type fuzzy query (nucleo-matcher), Enter accepts, Esc clears.".to_string();
+                state.status_banner = format!(
+                    "Filter {}: type fuzzy query (nucleo-matcher), Enter locks, Esc clears.",
+                    state.active_tab.title()
+                );
             }
             Vec::new()
         }
@@ -177,10 +188,19 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
                 InputMode::Filter => {
                     if !state.filter_query.is_empty() {
                         state.filter_query.clear();
-                        state.recompute_tree_filter();
+                        state.recompute_active_tab_filter();
                     }
                     state.mode = InputMode::Normal;
                     state.status_banner = "Filter cleared.".to_string();
+                }
+                InputMode::LaunchModal => {
+                    state.mode = InputMode::Normal;
+                    state.status_banner = "Cancelled Launch Configurator.".to_string();
+                }
+                InputMode::ConfirmKillSession => {
+                    state.mode = InputMode::Normal;
+                    state.status_banner =
+                        "Cancelled; live tmux session remains active.".to_string();
                 }
                 InputMode::ThemePicker => {
                     state.theme_index = state.theme_pre_picker_index;
@@ -191,7 +211,8 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
                 }
                 InputMode::Composer => {
                     state.mode = InputMode::Normal;
-                    state.status_banner = "Closed Task Dispatch Composer (draft retained).".to_string();
+                    state.status_banner =
+                        "Closed Task Dispatch Composer (draft retained).".to_string();
                 }
                 InputMode::Help => {
                     state.mode = state.previous_non_help_mode;
@@ -201,14 +222,19 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::FilterInputChar(ch) => {
+            let clean_ch = if crate::sessions::is_emoji_char(ch) {
+                return Vec::new();
+            } else {
+                ch
+            };
             match state.mode {
                 InputMode::Filter => {
-                    state.filter_query.push(ch);
-                    state.selected_pos = 0;
-                    state.recompute_tree_filter();
+                    state.filter_query.push(clean_ch);
+                    state.set_active_selected_pos(0);
+                    state.recompute_active_tab_filter();
                 }
                 InputMode::ThemePicker => {
-                    state.theme_query.push(ch);
+                    state.theme_query.push(clean_ch);
                     state.theme_selected_pos = 0;
                     state.recompute_theme_filter();
                     sync_preview_theme(state);
@@ -221,8 +247,8 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
             match state.mode {
                 InputMode::Filter => {
                     state.filter_query.pop();
-                    state.selected_pos = 0;
-                    state.recompute_tree_filter();
+                    state.set_active_selected_pos(0);
+                    state.recompute_active_tab_filter();
                 }
                 InputMode::ThemePicker => {
                     state.theme_query.pop();
@@ -238,7 +264,7 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
             match state.mode {
                 InputMode::Filter => {
                     state.filter_query.clear();
-                    state.recompute_tree_filter();
+                    state.recompute_active_tab_filter();
                 }
                 InputMode::ThemePicker => {
                     state.theme_query.clear();
@@ -249,30 +275,216 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Action::ConfirmSelection => {
-            match state.mode {
-                InputMode::Filter => {
-                    state.mode = InputMode::Normal;
-                    let count = state.filtered_tree.len();
-                    state.status_banner = format!(
-                        "Filter locked ({count} match(es) for '{}').",
-                        state.filter_query
-                    );
-                    Vec::new()
+        Action::ConfirmSelection => match state.mode {
+            InputMode::Filter => {
+                state.mode = InputMode::Normal;
+                let count = state.active_list_len();
+                state.status_banner = format!(
+                    "Filter locked ({count} match(es) for '{}').",
+                    state.filter_query
+                );
+                Vec::new()
+            }
+            InputMode::ThemePicker => {
+                if let Some(m) = state.filtered_themes.get(state.theme_selected_pos) {
+                    state.theme_index = m.index;
+                    state.theme_pre_picker_index = m.index;
                 }
-                InputMode::ThemePicker => {
-                    if let Some(m) = state.filtered_themes.get(state.theme_selected_pos) {
-                        state.theme_index = m.index;
-                        state.theme_pre_picker_index = m.index;
+                state.mode = InputMode::Normal;
+                let theme_name = state.theme().name.to_string();
+                state.status_banner = format!("Applied theme '{theme_name}'.");
+                vec![Effect::SaveTheme { theme_name }]
+            }
+            _ => Vec::new(),
+        },
+        Action::PrimaryEnter => {
+            if state.active_tab == DetailTab::Sessions {
+                if let Some(sess) = state.selected_session().cloned() {
+                    return launch_or_attach_session_record(state, &sess);
+                }
+            }
+            open_launch_configurator(state, false)
+        }
+        Action::OpenLaunchModal { detached } => open_launch_configurator(state, detached),
+        Action::QuickAttachOrConfigure => {
+            if state.active_tab == DetailTab::Sessions {
+                if let Some(sess) = state.selected_session().cloned() {
+                    if sess.state == SessionLiveness::Live {
+                        return launch_or_attach_session_record(state, &sess);
                     }
-                    state.mode = InputMode::Normal;
-                    let theme_name = state.theme().name.to_string();
-                    state.status_banner = format!("Applied theme '{theme_name}'.");
-                    vec![Effect::SaveTheme { theme_name }]
+                    state.populate_launch_modal(false, Some(sess));
+                    state.mode = InputMode::LaunchModal;
+                    state.status_banner =
+                        "Session is saved (not live); configure launch to resume.".to_string();
+                    return Vec::new();
                 }
-                _ => Vec::new(),
+            }
+            if let Some(spec) = build_quick_attach_spec_if_live(state) {
+                state.status_banner = "Attaching directly to live tmux workspace...".to_string();
+                vec![Effect::LaunchWorkspace { spec }]
+            } else {
+                open_launch_configurator(state, false)
             }
         }
+        Action::LaunchPrevField => {
+            if state.mode == InputMode::LaunchModal {
+                step_launch_field(state, -1);
+            }
+            Vec::new()
+        }
+        Action::LaunchNextField => {
+            if state.mode == InputMode::LaunchModal {
+                step_launch_field(state, 1);
+            }
+            Vec::new()
+        }
+        Action::LaunchPrevOption => {
+            if state.mode == InputMode::LaunchModal {
+                cycle_launch_option(state, -1);
+            }
+            Vec::new()
+        }
+        Action::LaunchNextOption => {
+            if state.mode == InputMode::LaunchModal {
+                cycle_launch_option(state, 1);
+            }
+            Vec::new()
+        }
+        Action::LaunchToggleDetached => {
+            if state.mode == InputMode::LaunchModal {
+                state.launch_modal.detached = !state.launch_modal.detached;
+            }
+            Vec::new()
+        }
+        Action::ConfirmLaunch => {
+            if state.mode != InputMode::LaunchModal {
+                return Vec::new();
+            }
+            let spec = state.launch_modal.build_launch_spec(&state.providers);
+            // Persist user preferences for next launch
+            if let Some(lead) = spec.providers.first() {
+                state.tui_prefs.last_provider = Some(lead.clone());
+                if let Some(ref m) = spec.model {
+                    state
+                        .tui_prefs
+                        .model_by_provider
+                        .insert(lead.clone(), m.clone());
+                }
+                if let Some(ref e) = spec.effort {
+                    state
+                        .tui_prefs
+                        .effort_by_provider
+                        .insert(lead.clone(), e.clone());
+                }
+            }
+            state.tui_prefs.last_mode = Some(spec.mode.clone());
+            if let Some(ref prof) = spec.profile {
+                state.tui_prefs.last_profile = Some(prof.clone());
+            }
+            state.mode = InputMode::Normal;
+            let action_word = if spec.attach {
+                "Launching"
+            } else {
+                "Spawning detached"
+            };
+            state.status_banner = format!("{action_word}: {}", spec.command_preview());
+            vec![
+                Effect::SaveTuiPrefs {
+                    prefs: state.tui_prefs.clone(),
+                },
+                Effect::LaunchWorkspace { spec },
+            ]
+        }
+        Action::ToggleGlobalSessions => {
+            state.sessions_global_scope = !state.sessions_global_scope;
+            state.recompute_sessions_filter();
+            let scope_label = if state.sessions_global_scope {
+                "GLOBAL (all repositories)"
+            } else {
+                "WORKSPACE (active repository & pillars)"
+            };
+            state.status_banner = format!(
+                "Sessions scope: {scope_label} ({} visible).",
+                state.filtered_sessions.len()
+            );
+            Vec::new()
+        }
+        Action::CopySessionId => {
+            if let Some(sess) = state.selected_session() {
+                if sess.has_provider_sid && !sess.session_id.is_empty() {
+                    let sid = sess.session_id.clone();
+                    state.status_banner = format!("Copying Session ID '{sid}' to clipboard...");
+                    return vec![Effect::CopySessionId { session_id: sid }];
+                }
+            }
+            state.status_banner =
+                "No recorded provider Session ID on the current selection.".to_string();
+            Vec::new()
+        }
+        Action::ClipboardCopied(res) => {
+            match res {
+                Ok(sid) => {
+                    state.status_banner = format!("Copied Session ID '{sid}' to system clipboard.");
+                }
+                Err(err) => {
+                    state.status_banner = format!("Clipboard copy failed: {err}");
+                }
+            }
+            Vec::new()
+        }
+        Action::PromptKillSession => {
+            if let Some(sess) = state.selected_session().cloned() {
+                if sess.state == SessionLiveness::Live {
+                    if let Some(tmux_session) = sess.tmux_session {
+                        state.confirm_kill = ConfirmKillState {
+                            tmux_session,
+                            provider: sess.provider,
+                            session_id: sess.session_id,
+                            target_label: sess.target_label,
+                        };
+                        state.mode = InputMode::ConfirmKillSession;
+                        state.status_banner =
+                            "Confirm ending live tmux session (Enter/y confirm, Esc/n cancel)."
+                                .to_string();
+                        return Vec::new();
+                    }
+                }
+            }
+            state.status_banner =
+                "Selected session is not live in tmux (saved history on disk is preserved)."
+                    .to_string();
+            Vec::new()
+        }
+        Action::ConfirmKillSession => {
+            if state.mode != InputMode::ConfirmKillSession {
+                return Vec::new();
+            }
+            let tmux_session = state.confirm_kill.tmux_session.clone();
+            let session_id = state.confirm_kill.session_id.clone();
+            state.mode = InputMode::Normal;
+            if tmux_session.is_empty() {
+                return Vec::new();
+            }
+            state.status_banner =
+                format!("Ending live tmux session '{tmux_session}' (history preserved)...");
+            vec![Effect::KillTmuxSession {
+                tmux_session,
+                session_id,
+            }]
+        }
+        Action::SessionKilled(res) => match res {
+            Ok(msg) => {
+                state.status_banner = msg;
+                vec![Effect::LoadSnapshot {
+                    explicit_repo: state.explicit_repo.clone(),
+                    explicit_pillar: state.explicit_pillar.clone(),
+                }]
+            }
+            Err(err) => {
+                state.status_banner = format!("Failed to end tmux session: {err}");
+                Vec::new()
+            }
+        },
         Action::OpenThemePicker => {
             state.theme_pre_picker_index = state.theme_index;
             state.theme_query.clear();
@@ -284,7 +496,8 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
                 .unwrap_or(0);
             state.mode = InputMode::ThemePicker;
             state.status_banner =
-                "Theme Picker: type to fuzzy filter 23 palettes, Enter applies, Esc reverts.".to_string();
+                "Theme Picker: type to fuzzy filter 23 palettes, Enter applies, Esc reverts."
+                    .to_string();
             Vec::new()
         }
         Action::CycleTheme => {
@@ -330,7 +543,7 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
         }
         Action::ComposerPaste(text) => {
             if state.mode == InputMode::Composer {
-                state.composer.textarea.insert_str(&text);
+                state.composer.textarea.insert_str(sanitize_multiline(&text));
             }
             Vec::new()
         }
@@ -368,7 +581,7 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
             }
             state.composer.dispatching = true;
             state.mode = InputMode::Normal;
-            state.active_tab = DetailTab::TasksOrchestrator;
+            state.switch_tab(DetailTab::Tasks);
             let template = state.composer.template().to_string();
             let difficulty = state.composer.difficulty().to_string();
             let target_label = state
@@ -376,9 +589,8 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
                 .target_pillar
                 .clone()
                 .unwrap_or_else(|| state.composer.target_workspace_id.clone());
-            state.status_banner = format!(
-                "Dispatching '{template}' ({difficulty}) objective to {target_label}..."
-            );
+            state.status_banner =
+                format!("Dispatching '{template}' ({difficulty}) objective to {target_label}...");
             vec![Effect::DispatchTask {
                 repo_path: state.composer.target_repo.clone(),
                 pillar: state.composer.target_pillar.clone(),
@@ -399,14 +611,14 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
                         "Enter task objective for lead worker (multi-line supported; Ctrl+S dispatches)...",
                     );
                     state.composer.textarea = fresh;
-                    state.status_banner = format!("Task dispatched: {msg}");
+                    state.status_banner = format!("Task dispatched: {}", sanitize_no_emoji(&msg));
                     vec![Effect::LoadSnapshot {
                         explicit_repo: state.explicit_repo.clone(),
                         explicit_pillar: state.explicit_pillar.clone(),
                     }]
                 }
                 Err(err) => {
-                    state.status_banner = format!("Dispatch error: {err}");
+                    state.status_banner = format!("Dispatch error: {}", sanitize_no_emoji(&err));
                     Vec::new()
                 }
             }
@@ -415,7 +627,7 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
         Action::RunPillarVerify => start_verifier_run(state, VerifierStage::Verify),
         Action::VerifierLineReceived { run_id, line } => {
             if state.verifier.active_run_id == Some(run_id) {
-                state.verifier.log_lines.push(line);
+                state.verifier.log_lines.push(sanitize_no_emoji(&line));
                 if state.verifier.log_lines.len() > 500 {
                     let drain_count = state.verifier.log_lines.len() - 500;
                     state.verifier.log_lines.drain(0..drain_count);
@@ -445,46 +657,37 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Action::LaunchTmuxCockpit { attach } => {
-            if let Some(effect) = build_cockpit_effect(state, attach) {
-                let mode_str = if attach { "Attaching" } else { "Spawning detached" };
-                state.status_banner = format!("{mode_str} workspaces-open tmux cockpit...");
-                vec![effect]
-            } else {
-                state.status_banner = "No repository or pillar selected to open.".to_string();
+        Action::CockpitLaunched(result) => match result {
+            Ok(msg) => {
+                state.status_banner = sanitize_no_emoji(&msg);
+                vec![Effect::LoadSnapshot {
+                    explicit_repo: state.explicit_repo.clone(),
+                    explicit_pillar: state.explicit_pillar.clone(),
+                }]
+            }
+            Err(err) => {
+                state.status_banner = format!("workspaces-open error: {}", sanitize_no_emoji(&err));
                 Vec::new()
             }
-        }
-        Action::CockpitLaunched(result) => {
-            match result {
-                Ok(msg) => {
-                    state.status_banner = msg;
-                    vec![Effect::LoadSnapshot {
-                        explicit_repo: state.explicit_repo.clone(),
-                        explicit_pillar: state.explicit_pillar.clone(),
-                    }]
-                }
-                Err(err) => {
-                    state.status_banner = format!("workspaces-open error: {err}");
-                    Vec::new()
-                }
-            }
-        }
+        },
         Action::Paste(text) => {
             match state.mode {
                 InputMode::Composer => {
-                    state.composer.textarea.insert_str(&text);
+                    state
+                        .composer
+                        .textarea
+                        .insert_str(sanitize_multiline(&text));
                 }
                 InputMode::Filter => {
-                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    let clean = sanitize_no_emoji(&text);
                     if !clean.is_empty() {
                         state.filter_query.push_str(&clean);
-                        state.selected_pos = 0;
-                        state.recompute_tree_filter();
+                        state.set_active_selected_pos(0);
+                        state.recompute_active_tab_filter();
                     }
                 }
                 InputMode::ThemePicker => {
-                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    let clean = sanitize_no_emoji(&text);
                     if !clean.is_empty() {
                         state.theme_query.push_str(&clean);
                         state.theme_selected_pos = 0;
@@ -492,11 +695,18 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
                         sync_preview_theme(state);
                     }
                 }
-                InputMode::Normal | InputMode::Help => {}
+                _ => {}
             }
             Vec::new()
         }
     }
+}
+
+fn sanitize_multiline(input: &str) -> String {
+    input
+        .chars()
+        .filter(|&c| !crate::sessions::is_emoji_char(c))
+        .collect()
 }
 
 fn sync_preview_theme(state: &mut AppState) {
@@ -507,57 +717,319 @@ fn sync_preview_theme(state: &mut AppState) {
     }
 }
 
-fn populate_composer_targets(state: &mut AppState) {
-    let default_lead = state.default_lead_role.clone();
-    if let Some(node) = state.selected_tree_node().cloned() {
+fn open_launch_configurator(state: &mut AppState, detached: bool) -> Vec<Effect> {
+    let preselected_session = if state.active_tab == DetailTab::Sessions {
+        state.selected_session().cloned()
+    } else {
+        None
+    };
+    state.populate_launch_modal(detached, preselected_session);
+    state.mode = InputMode::LaunchModal;
+    state.status_banner =
+        "Configure Launch: Up/Down field, Left/Right change option, Enter launch, Esc cancel."
+            .to_string();
+    Vec::new()
+}
+
+fn build_quick_attach_spec_if_live(state: &AppState) -> Option<WorkspaceLaunchSpec> {
+    if state.active_tab == DetailTab::Repos {
+        let node = state.selected_repo_node()?;
         match node.kind {
-            TreeNodeKind::Pillar(idx) => {
-                if let Some(p) = state.pillars.get(idx) {
-                    state.composer.target_repo = if p.checkout_exists {
-                        p.checkout_path.clone()
-                    } else {
-                        p.repo_path.clone()
-                    };
-                    state.composer.target_pillar = Some(p.name.clone());
-                    state.composer.target_workspace_id = p.workspace_id.clone();
-                    state.composer.target_lead = if p.lead_role.is_empty() {
-                        default_lead
-                    } else {
-                        p.lead_role.clone()
-                    };
-                    state.composer.target_seam = p.name.clone();
+            RepoNodeKind::WorktreeSet(ws_idx) => {
+                let ws = state.worktree_sets.get(ws_idx)?;
+                let is_live = state.live_panel_by_wid.contains_key(&ws.workspace_id)
+                    || ws.live_sessions > 0;
+                if !is_live {
+                    return None;
                 }
+                return Some(WorkspaceLaunchSpec {
+                    repo_path: ws.repo_path.clone(),
+                    pillar: ws.pillar.clone(),
+                    set_name: ws.pillar.is_none().then(|| ws.set_name.clone()),
+                    attach_live_only: true,
+                    mode: "solo".to_string(),
+                    providers: Vec::new(),
+                    orchestrator_provider: None,
+                    model: None,
+                    effort: None,
+                    profile: None,
+                    resume_session: None,
+                    continue_latest: false,
+                    attach: true,
+                    direct_tmux_session: state.live_panel_by_wid.get(&ws.workspace_id).cloned(),
+                });
             }
-            TreeNodeKind::WorktreeSet(idx) => {
-                if let Some(ws) = state.worktree_sets.get(idx) {
-                    state.composer.target_repo = ws.repo_path.clone();
-                    state.composer.target_pillar = ws.pillar.clone();
-                    state.composer.target_workspace_id = ws.workspace_id.clone();
-                    state.composer.target_lead = if ws.lead_role.is_empty() {
-                        default_lead
-                    } else {
-                        ws.lead_role.clone()
-                    };
-                    state.composer.target_seam =
-                        ws.pillar.clone().unwrap_or_else(|| "general".to_string());
+            RepoNodeKind::Repository(idx) => {
+                let repo = state.repositories.get(idx)?;
+                let wid = format!("{}:default", repo.id.trim_start_matches("local:"));
+                if !state.live_panel_by_wid.contains_key(&wid) {
+                    return None;
                 }
+                return Some(WorkspaceLaunchSpec {
+                    repo_path: repo.local_path.clone(),
+                    pillar: None,
+                    set_name: Some("default".to_string()),
+                    attach_live_only: true,
+                    mode: "solo".to_string(),
+                    providers: Vec::new(),
+                    orchestrator_provider: None,
+                    model: None,
+                    effort: None,
+                    profile: None,
+                    resume_session: None,
+                    continue_latest: false,
+                    attach: true,
+                    direct_tmux_session: state.live_panel_by_wid.get(&wid).cloned(),
+                });
             }
-            TreeNodeKind::Repository(idx) => {
-                if let Some(repo) = state.repositories.get(idx) {
-                    state.composer.target_repo = repo.local_path.clone();
-                    if let Some(first_p) = state.pillars.iter().find(|p| p.repo_id == repo.id) {
-                        state.composer.target_pillar = Some(first_p.name.clone());
-                        state.composer.target_workspace_id = first_p.workspace_id.clone();
-                        state.composer.target_seam = first_p.name.clone();
-                    } else {
-                        state.composer.target_pillar = None;
-                        state.composer.target_workspace_id = format!("{}:default", repo.name);
-                        state.composer.target_seam = "general".to_string();
+        }
+    }
+
+    let pillar = state.selected_pillar()?;
+    let is_live =
+        state.live_panel_by_wid.contains_key(&pillar.workspace_id) || pillar.live_sessions > 0;
+    if !is_live {
+        return None;
+    }
+    Some(WorkspaceLaunchSpec {
+        repo_path: pillar.repo_path.clone(),
+        pillar: Some(pillar.name.clone()),
+        set_name: None,
+        attach_live_only: true,
+        mode: "solo".to_string(),
+        providers: Vec::new(),
+        orchestrator_provider: None,
+        model: None,
+        effort: None,
+        profile: None,
+        resume_session: None,
+        continue_latest: false,
+        attach: true,
+        direct_tmux_session: state.live_panel_by_wid.get(&pillar.workspace_id).cloned(),
+    })
+}
+
+fn launch_or_attach_session_record(state: &mut AppState, sess: &SessionRecord) -> Vec<Effect> {
+    let mut repo_path = sess.directory.clone();
+    let mut pillar = None;
+    let mut set_name = Some("default".to_string());
+    let mut profile = "trusted".to_string();
+
+    if let Some(p) = state
+        .pillars
+        .iter()
+        .find(|p| paths_match_or_nested(&sess.directory, &p.checkout_path))
+    {
+        repo_path = p.repo_path.clone();
+        pillar = Some(p.name.clone());
+        set_name = None;
+        profile = "pillar-writer".to_string();
+    } else if let Some(r) = state
+        .repositories
+        .iter()
+        .find(|r| paths_match_or_nested(&sess.directory, &r.local_path))
+    {
+        repo_path = r.local_path.clone();
+    }
+
+    if sess.state == SessionLiveness::Live {
+        let direct = sess
+            .tmux_panel_session
+            .clone()
+            .or_else(|| sess.tmux_session.clone());
+        let spec = WorkspaceLaunchSpec {
+            repo_path,
+            pillar,
+            set_name,
+            attach_live_only: true,
+            mode: "solo".to_string(),
+            providers: Vec::new(),
+            orchestrator_provider: None,
+            model: None,
+            effort: None,
+            profile: None,
+            resume_session: None,
+            continue_latest: false,
+            attach: true,
+            direct_tmux_session: direct,
+        };
+        state.status_banner = format!("Attaching to live session '{}'...", sess.session_id);
+        return vec![Effect::LaunchWorkspace { spec }];
+    }
+
+    let spec = WorkspaceLaunchSpec {
+        repo_path,
+        pillar,
+        set_name,
+        attach_live_only: false,
+        mode: "solo".to_string(),
+        providers: vec![sess.provider.clone()],
+        orchestrator_provider: None,
+        model: sess.model.clone(),
+        effort: sess.effort.clone(),
+        profile: Some(profile),
+        resume_session: Some(sess.session_id.clone()),
+        continue_latest: false,
+        attach: true,
+        direct_tmux_session: None,
+    };
+    state.status_banner = format!(
+        "Resuming {} Session ID '{}' in tmux...",
+        sess.provider, sess.session_id
+    );
+    vec![Effect::LaunchWorkspace { spec }]
+}
+
+fn step_launch_field(state: &mut AppState, delta: isize) {
+    let len = state.launch_modal.visible_fields().len();
+    if len == 0 {
+        return;
+    }
+    let cur = state.launch_modal.focused_field_pos.min(len - 1) as isize;
+    let next = (cur + delta).rem_euclid(len as isize) as usize;
+    state.launch_modal.focused_field_pos = next;
+}
+
+fn wrap_index(cur: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        ((cur as isize) + delta).rem_euclid(len as isize) as usize
+    }
+}
+
+fn cycle_launch_option(state: &mut AppState, delta: isize) {
+    let field = state.launch_modal.focused_field();
+    let prov_len = state.providers.len().max(1);
+
+    match field {
+        LaunchField::Mode => {
+            let prev_mode = state.launch_modal.selected_mode();
+            let m_len = state.launch_modal.mode_options.len();
+            state.launch_modal.mode_idx = wrap_index(state.launch_modal.mode_idx, m_len, delta);
+            let next_mode = state.launch_modal.selected_mode();
+
+            if next_mode == LaunchModeOption::ResumeSession
+                && matches!(state.launch_modal.selected_continuity(), ContinuityChoice::Fresh)
+            {
+                if state.launch_modal.continuity_options.len() > 2 {
+                    state.launch_modal.continuity_idx = 2;
+                    if let ContinuityChoice::SavedSession(rec) =
+                        state.launch_modal.selected_continuity().clone()
+                    {
+                        if let Some(p_idx) =
+                            state.providers.iter().position(|p| p.id == rec.provider)
+                        {
+                            state.launch_modal.lead_provider_idx = p_idx;
+                            state
+                                .launch_modal
+                                .sync_model_effort_for_provider(&state.providers, &state.tui_prefs);
+                        }
                     }
-                    state.composer.target_lead = default_lead;
+                } else if state.launch_modal.continuity_options.len() > 1 {
+                    state.launch_modal.continuity_idx = 1;
+                }
+            } else if prev_mode == LaunchModeOption::ResumeSession
+                && next_mode != LaunchModeOption::ResumeSession
+            {
+                state.launch_modal.continuity_idx = 0;
+            }
+            state.launch_modal.clamp_focus();
+        }
+        LaunchField::LeadProvider => {
+            state.launch_modal.lead_provider_idx =
+                wrap_index(state.launch_modal.lead_provider_idx, prov_len, delta);
+            state
+                .launch_modal
+                .sync_model_effort_for_provider(&state.providers, &state.tui_prefs);
+            if let ContinuityChoice::SavedSession(rec) = state.launch_modal.selected_continuity() {
+                let cur_prov = state
+                    .launch_modal
+                    .lead_provider(&state.providers)
+                    .map(|p| p.id.as_str())
+                    .unwrap_or("");
+                if rec.provider != cur_prov {
+                    state.launch_modal.continuity_idx = 0;
                 }
             }
         }
+        LaunchField::ReviewerProvider => {
+            state.launch_modal.reviewer_provider_idx =
+                wrap_index(state.launch_modal.reviewer_provider_idx, prov_len, delta);
+        }
+        LaunchField::VerifierProvider => {
+            state.launch_modal.verifier_provider_idx =
+                wrap_index(state.launch_modal.verifier_provider_idx, prov_len, delta);
+        }
+        LaunchField::OrchestratorProvider => {
+            state.launch_modal.orchestrator_provider_idx =
+                wrap_index(state.launch_modal.orchestrator_provider_idx, prov_len, delta);
+        }
+        LaunchField::Model => {
+            let m_len = state.launch_modal.model_choices(&state.providers).len();
+            state.launch_modal.model_idx = wrap_index(state.launch_modal.model_idx, m_len, delta);
+            let eff_len = state.launch_modal.effort_choices(&state.providers).len();
+            if state.launch_modal.effort_idx >= eff_len {
+                state.launch_modal.effort_idx = 0;
+            }
+        }
+        LaunchField::Effort => {
+            let e_len = state.launch_modal.effort_choices(&state.providers).len();
+            state.launch_modal.effort_idx =
+                wrap_index(state.launch_modal.effort_idx, e_len, delta);
+        }
+        LaunchField::Profile => {
+            state.launch_modal.profile_idx = wrap_index(
+                state.launch_modal.profile_idx,
+                PERMISSION_PROFILES.len(),
+                delta,
+            );
+        }
+        LaunchField::Continuity => {
+            let c_len = state.launch_modal.continuity_options.len();
+            state.launch_modal.continuity_idx =
+                wrap_index(state.launch_modal.continuity_idx, c_len, delta);
+            if let ContinuityChoice::SavedSession(rec) =
+                state.launch_modal.selected_continuity().clone()
+            {
+                if let Some(p_idx) = state.providers.iter().position(|p| p.id == rec.provider) {
+                    state.launch_modal.lead_provider_idx = p_idx;
+                    state
+                        .launch_modal
+                        .sync_model_effort_for_provider(&state.providers, &state.tui_prefs);
+                }
+            }
+        }
+    }
+}
+
+fn populate_composer_targets(state: &mut AppState) {
+    let default_lead = state
+        .tui_prefs
+        .last_provider
+        .clone()
+        .unwrap_or_else(|| state.default_lead_role.clone());
+
+    if let Some(p) = state.selected_pillar().cloned() {
+        state.composer.target_repo = if p.checkout_exists {
+            p.checkout_path.clone()
+        } else {
+            p.repo_path.clone()
+        };
+        state.composer.target_pillar = Some(p.name.clone());
+        state.composer.target_workspace_id = p.workspace_id.clone();
+        state.composer.target_lead = if p.lead_role.is_empty() {
+            default_lead
+        } else {
+            p.lead_role.clone()
+        };
+        state.composer.target_seam = p.name.clone();
+    } else if let Some(repo) = state.selected_repo().cloned() {
+        state.composer.target_repo = repo.local_path.clone();
+        state.composer.target_pillar = None;
+        state.composer.target_workspace_id = format!("{}:default", repo.name);
+        state.composer.target_lead = default_lead;
+        state.composer.target_seam = "general".to_string();
     }
 }
 
@@ -591,8 +1063,7 @@ fn start_verifier_run(state: &mut AppState, stage: VerifierStage) -> Vec<Effect>
             .to_string(),
     ];
 
-    state.active_tab = DetailTab::VerifierOutput;
-    state.detail_scroll = 0;
+    state.switch_tab(DetailTab::Tasks);
     state.status_banner = format!(
         "Running hydrogen_pillar_verifier.py --pillar {} --stage {}...",
         pillar.name,
@@ -607,60 +1078,4 @@ fn start_verifier_run(state: &mut AppState, stage: VerifierStage) -> Vec<Effect>
         verifier_script: state.verifier_script.clone(),
         repo_config: state.repo_config_path.clone(),
     }]
-}
-
-fn build_cockpit_effect(state: &AppState, attach: bool) -> Option<Effect> {
-    let node = state.selected_tree_node()?;
-    match node.kind {
-        TreeNodeKind::Pillar(idx) => {
-            let p = state.pillars.get(idx)?;
-            Some(Effect::OpenTmuxCockpit {
-                repo_path: p.repo_path.clone(),
-                pillar: Some(p.name.clone()),
-                set_name: None,
-                attach,
-            })
-        }
-        TreeNodeKind::WorktreeSet(idx) => {
-            let ws = state.worktree_sets.get(idx)?;
-            if ws.layout_mode == "pillar" && ws.pillar.is_some() {
-                Some(Effect::OpenTmuxCockpit {
-                    repo_path: ws.repo_path.clone(),
-                    pillar: ws.pillar.clone(),
-                    set_name: None,
-                    attach,
-                })
-            } else {
-                Some(Effect::OpenTmuxCockpit {
-                    repo_path: ws.repo_path.clone(),
-                    pillar: None,
-                    set_name: Some(ws.set_name.clone()),
-                    attach,
-                })
-            }
-        }
-        TreeNodeKind::Repository(idx) => {
-            let repo = state.repositories.get(idx)?;
-            let first_mounted_pillar = state
-                .pillars
-                .iter()
-                .find(|p| p.repo_id == repo.id && p.checkout_exists)
-                .map(|p| p.name.clone());
-            if let Some(pillar) = first_mounted_pillar {
-                Some(Effect::OpenTmuxCockpit {
-                    repo_path: repo.local_path.clone(),
-                    pillar: Some(pillar),
-                    set_name: None,
-                    attach,
-                })
-            } else {
-                Some(Effect::OpenTmuxCockpit {
-                    repo_path: repo.local_path.clone(),
-                    pillar: None,
-                    set_name: Some("default".to_string()),
-                    attach,
-                })
-            }
-        }
-    }
 }

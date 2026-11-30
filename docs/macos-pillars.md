@@ -1,6 +1,6 @@
 # Hydrogen 9-Pillar macOS Operator Guide
 
-This guide documents how to run Hydrogen's nine persistent pillar worktrees natively on Apple Silicon macOS using `workspaces`, `workspaces-open`, `agent-workspaces-zed`, deterministic Rust verifiers, and scoped per-pillar MCP/Python environments.
+This guide documents how to run Hydrogen's nine persistent pillar worktrees natively on Apple Silicon macOS using `aw-tui`, `workspaces`, `workspaces-open`, `agent-workspaces-zed`, deterministic Rust verifiers, and scoped per-pillar MCP/Python environments.
 
 ## 1. Architecture and Anti-Sprawl Invariants
 
@@ -17,40 +17,70 @@ This guide documents how to run Hydrogen's nine persistent pillar worktrees nati
 
 ### Rust Terminal Cockpit (`aw-tui`)
 
-Launch the standalone Rust three-pane cockpit (`crates/aw-tui`, installed to `~/.local/bin/aw-tui` by `make install-macos`):
+Launch the standalone Rust terminal cockpit (`crates/aw-tui`, installed to `~/.local/bin/aw-tui` by `make install-macos`):
 
 ```sh
 aw-tui --repo /Users/hyper-dev/Developer/in-review/trading-system
 aw-tui --repo /Users/hyper-dev/Developer/in-review/trading-system --pillar spark
 aw-tui --dump-keymap
+aw-tui --dump-state
 ```
 
-Key capabilities inside `aw-tui`:
-- `/` or `Ctrl+P`: zero-allocation `nucleo-matcher` fuzzy filter across repositories, all nine Hydrogen pillars, crate seams, scoped MCP servers, Python environments, and saved sets.
-- `1` / `2` / `3` (`Tab` / `Shift+Tab`): switch center inspector between `[1] Overview & Seams`, `[2] Tasks & Orchestrator` (`.coordination/*/state.json` and `.orchestrator/snapshot.md`), and `[3] Verifier & Gate Output`.
-- `c` / `v`: run `hydrogen_pillar_verifier.py` asynchronously for `--stage execute` (`c`) or `--stage verify` (`v`) without blocking UI rendering.
-- `d`: open the multi-line `tui-textarea` Task Dispatch Composer (`Ctrl+S` dispatches via `agent-workspaces dispatch`, `Ctrl+Z` / `Ctrl+R` undo/redo).
-- `t` / `T`: open the 23-palette `panel-theme` picker with live preview or cycle themes.
-- `Enter` / `o` / `O`: restore terminal cleanly and attach (`Enter`/`o`) or prepare detached (`O`) the 2x2 `tmux` cockpit via `workspaces-open --pillar <name>`.
+Top-level navigation and responsive design:
+- `1` / `2` / `3` / `4` (`Tab` / `Shift+Tab`): switch across `[1] Pillars`, `[2] Repos`, `[3] Sessions`, and `[4] Tasks`.
+- Wide terminals (`>= 100` columns) render a side-by-side Master/Inspector cockpit; narrow terminals (`< 100` columns) automatically reflow into a stacked vertical layout.
+- `/` or `Ctrl+P`: zero-allocation `nucleo-matcher` fuzzy filter on the active tab (pillars, repositories, live/saved sessions, or coordination tasks).
+- `t` / `T`: open the 23-palette `panel-theme` picker with live preview or cycle themes directly.
 - `F1` / `?`: inspect the keymap reference auto-generated from `KEYMAP`.
 
-### Interactive FZF Tree (`workspaces`)
+#### Interactive Launch & Session Configurator Modal (`Enter` / `o`, Quick Attach `a`)
 
-Run `workspaces` from Ghostty or any macOS terminal:
+Pressing `Enter` or `o` on any Pillar or Repository opens the **Launch & Session Configurator Modal** rather than immediately spawning a 4-pane grid:
+- **Launch Mode**:
+  - `Attach Live Session` (automatically offered first when a live `panel` tmux session already exists for the target; pressing `a` from the list attaches immediately without opening the modal).
+  - `Solo (1 Agent)` **[Default]** (`--mode solo`): launches a single focused agent pane in the pillar or repository.
+  - `Pair (Lead + Reviewer)` (`--mode pair`): launches 2 side-by-side panes (`pillar-writer` lead + `pillar-reader` reviewer).
+  - `Swarm Grid (4 Panes: 3 Workers + Orchestrator)` (`--mode grid`): launches the full 2x2 multi-agent cockpit.
+  - `Resume Saved Session` (`--mode solo --resume-session <id>`): resumes a discovered historical Session ID in the target directory.
+- **First-Class Providers (`agy`, `claude`, `codex`, `grok`)**: dynamically reads `~/.config/agent-workspaces/providers/*.json` and checks executable availability across `~/.local/bin`, `/opt/homebrew/bin`, `~/.local/share/mise/shims`, `~/.cargo/bin`, and `PATH`. User selections persist in `~/.config/agent-workspaces/tui-prefs.json`.
+- **Model, Reasoning Effort, and Permission Profile**: cycle provider-specific models (including verified Antigravity `agy` models such as `claude-sonnet-5-5-high`, `claude-opus-5-5-high`, `gemini-4-hydrogen-high`, `gemini-4-neon-high`, `gemini-4-carbon-high`, `gemini-3.8-flash-high`, and `gpt-oss-120b-medium`), reasoning effort (`default`, `low`, `medium`, `high`, `xhigh`, `max`), and permission profile (`pillar-writer`, `trusted`, `safe`, `pillar-reader`, `yolo`) with a live flag explanation.
+- **Session Continuity & Live Command Preview**: choose `Fresh session`, `Continue latest` (`--continue`), or any discovered historical Session ID (`--resume-session <id>`), and inspect the exact `workspaces-open` command before pressing `Enter` (`d` toggles `--no-attach`).
+
+#### Dedicated `[3] Sessions` Tab & Omarchy-Style Session IDs
+
+`aw-tui` natively scans provider transcripts and session stores in `<10ms` across `agy` (`~/.gemini/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript.jsonl`), `claude` (`~/.claude/projects/**/*.jsonl`), `codex` (`~/.codex/sessions/**/*.jsonl`), and `grok` (`~/.grok/sessions/*/*`), enriched with live tmux `@aw_provider_session_id` metadata (and compatible with `agent-workspaces sessions-list --json`):
+- `/` fuzzy-filters sessions by Session ID, provider, pillar target, directory, or prompt summary.
+- `g` toggles between current workspace/pillar sessions and global sessions across all repositories.
+- `Enter` attaches to a `LIVE` tmux session or resumes a `SAVED` Session ID in tmux; `o` opens the Launch Configurator pre-populated with that Session ID.
+- `y` copies the full `session_id` to the system clipboard (`pbcopy` on macOS, `wl-copy`/`xclip` on Linux).
+- `x` opens a confirmation modal to end a live tmux session while preserving all conversation history on disk.
+
+#### Tasks & Asynchronous Deterministic Verification (`[4] Tasks`, `d`, `c`, `v`)
+
+- `d`: open the multi-line `tui-textarea` Task Dispatch Composer (`Ctrl+S` dispatches via `agent-workspaces dispatch`, `Ctrl+Z` / `Ctrl+R` undo/redo).
+- `c` / `v`: run `hydrogen_pillar_verifier.py` asynchronously for `--stage execute` (`c`) or `--stage verify` (`v`) with live step verdicts and streaming logs.
+
+### Interactive FZF Browser (`workspaces`)
+
+Run `workspaces` (or `workspaces sessions`) from Ghostty or any macOS terminal:
 
 ```sh
 workspaces
+workspaces sessions
 ```
 
-When `pillars/*` exists beside `/Users/hyper-dev/Developer/in-review/trading-system`, `workspaces` surfaces each pillar checkout with its branch (`pillar/<name>`), dirty file count, and active agent sessions.
+### Direct Tmux Cockpit (`workspaces-open`)
 
-### Direct 2x2 Tmux Cockpit (`workspaces-open --pillar <name>`)
-
-Open or reattach to a pillar's 2x2 `tmux` cockpit (`Ctrl-a` prefix, `Ctrl-a t` theme selector):
+Open a pillar in `solo`, `pair`, or `grid` mode, or resume an exact Session ID (`Ctrl-a` prefix inside tmux: `Ctrl-a s` session ID inspector, `Ctrl-a t` theme selector, `Ctrl-a z` pane zoom, `Ctrl-a d` detach):
 
 ```sh
+# Interactive wizard when invoked in a TTY without --yes/--mode:
 workspaces-open /Users/hyper-dev/Developer/in-review/trading-system --pillar spark
-workspaces-open /Users/hyper-dev/Developer/in-review/trading-system --pillar execution
+
+# Non-interactive Solo, Pair, Grid, or Resume by Session ID:
+workspaces-open /Users/hyper-dev/Developer/in-review/trading-system --pillar spark --yes --mode solo --providers agy --profile pillar-writer
+workspaces-open /Users/hyper-dev/Developer/in-review/trading-system --pillar execution --yes --mode pair --providers agy,claude
+workspaces-open /Users/hyper-dev/Developer/in-review/trading-system --pillar ml --yes --mode solo --providers agy --resume-session 0d4c5ef4-bab5-419a-959e-c2b7b10c103a
 ```
 
 Pillar mode records:
@@ -80,19 +110,20 @@ Per-repository seam definitions live in `config/repos/trading-system.json` (inst
 ### Mounting Scoped MCPs
 
 Only mount RAG servers for pillars that require them so context windows remain lean:
-- **Claude Code**: pass `--mcp-config <pillar-mcp.json> --strict-mcp-config` when running scoped sessions on `data`, `execution`, `research`, or `strategies`.
+- **Antigravity (`agy`) / Claude Code**: pass scoped workspace directories or `--mcp-config <pillar-mcp.json> --strict-mcp-config` when running scoped sessions on `data`, `execution`, `research`, or `strategies`.
 - **Codex CLI / Grok CLI**: register `exchanges-rag` or `brain-rag` via `codex mcp` or `grok mcp` scoped to the corresponding `pillars/<name>` working directory.
 - **ML and Spark Python Workers**: activate `/Users/hyper-dev/Developer/ml-envs/ml-lab/bin/python` for `pillar/ml` (PyTorch MPS) and `/Users/hyper-dev/Developer/ml-envs/llm-lab/bin/python` for `pillar/spark` (MLX local inference).
 
 ## 4. Provider Permission Profiles and macOS Seatbelt Sandboxing
 
-`config/providers/{grok,codex,claude}.json` define `pillar-writer` and `pillar-reader` alongside `safe`, `trusted`, and `yolo`:
+`config/providers/{agy,claude,codex,grok}.json` define `pillar-writer` and `pillar-reader` alongside `safe`, `trusted`, and `yolo`:
 
 | Provider | `pillar-writer` Flags | `pillar-reader` Flags |
 |---|---|---|
-| `grok` | `--permission-mode acceptEdits` | `--permission-mode plan --disallowed-tools Edit,Write` |
-| `codex` | `--sandbox workspace-write --ask-for-approval on-request` | `--sandbox read-only` |
+| `agy` | `--mode accept-edits` | `--mode plan --sandbox` |
 | `claude` | `--permission-mode acceptEdits` | `--permission-mode plan --disallowedTools Edit,Write` |
+| `codex` | `--sandbox workspace-write --ask-for-approval on-request` | `--sandbox read-only` |
+| `grok` | `--permission-mode acceptEdits` | `--permission-mode plan` |
 
 ### Optional Grok macOS Seatbelt Profile (`--sandbox hydrogen-writer`)
 

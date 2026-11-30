@@ -1,5 +1,5 @@
 use std::env;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,12 +20,15 @@ use crossterm::{execute, queue};
 use futures_util::StreamExt;
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command as TokioCommand;
 use tokio::sync::mpsc;
 
-use crate::action::{Action, Effect, VerifierRunSummary, VerifierStage};
-use crate::discovery::{discover_workspace_snapshot, locate_ai_workflows_root, persist_saved_theme};
+use crate::action::{Action, Effect, VerifierRunSummary, VerifierStage, WorkspaceLaunchSpec};
+use crate::discovery::{
+    discover_workspace_snapshot, home_dir, locate_ai_workflows_root, persist_saved_theme,
+    persist_tui_prefs,
+};
 use crate::keymap::{format_keymap_dump, resolve_key};
 use crate::state::AppState;
 use crate::ui::{self, FrameGeometry};
@@ -50,7 +53,6 @@ impl CliArgs {
     {
         let mut out = Self::default();
         let mut iter = args.into_iter();
-        // Skip argv[0]
         let _ = iter.next();
 
         while let Some(raw) = iter.next() {
@@ -108,7 +110,7 @@ impl CliArgs {
             "    --pillar <NAME>     Pre-select Hydrogen pillar (platform, research, ml, spark,\n",
             "                        data, ledger, execution, strategies, experience)\n",
             "    --dump-keymap       Print declarative keybinding table (TSV) and exit\n",
-            "    --dump-state        Print discovered repository and pillar state (JSON) and exit\n",
+            "    --dump-state        Print discovered repository, pillar, and session state (JSON) and exit\n",
             "    --log-file <PATH>   Write structured tracing diagnostics to file\n",
             "    -h, --help          Print help information\n",
             "    -V, --version       Print version\n"
@@ -150,8 +152,9 @@ fn init_logging(cli: &CliArgs, interactive_tui: bool) -> Result<()> {
     if let Some(path) = log_path {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .wrap_err_with(|| format!("failed to create log directory {}", parent.display()))?;
+                fs::create_dir_all(parent).wrap_err_with(|| {
+                    format!("failed to create log directory {}", parent.display())
+                })?;
             }
         }
         let file = OpenOptions::new()
@@ -176,10 +179,18 @@ fn init_logging(cli: &CliArgs, interactive_tui: bool) -> Result<()> {
     Ok(())
 }
 
-struct PendingForegroundHandoff {
-    repo_path: PathBuf,
-    pillar: Option<String>,
-    set_name: Option<String>,
+fn write_stdout_graceful(text: &str) -> Result<()> {
+    let mut out = io::stdout().lock();
+    match out.write_all(text.as_bytes()) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => return Ok(()),
+        Err(e) => return Err(e).wrap_err("failed writing to stdout"),
+    }
+    match out.flush() {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e).wrap_err("failed flushing stdout"),
+    }
 }
 
 pub async fn run_cli() -> Result<()> {
@@ -194,20 +205,17 @@ pub async fn run_cli() -> Result<()> {
     };
 
     if cli.show_help {
-        print!("{}", CliArgs::usage_text());
-        return Ok(());
+        return write_stdout_graceful(CliArgs::usage_text());
     }
     if cli.show_version {
-        println!("aw-tui {}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
+        return write_stdout_graceful(&format!("aw-tui {}\n", env!("CARGO_PKG_VERSION")));
     }
 
     let interactive = !cli.dump_keymap && !cli.dump_state;
     init_logging(&cli, interactive)?;
 
     if cli.dump_keymap {
-        print!("{}", format_keymap_dump());
-        return Ok(());
+        return write_stdout_graceful(&format_keymap_dump());
     }
 
     if cli.dump_state {
@@ -221,10 +229,12 @@ pub async fn run_cli() -> Result<()> {
             "repositories": snap.repositories,
             "pillars": snap.pillars,
             "worktree_sets": snap.worktree_sets,
+            "sessions": snap.sessions,
+            "providers": snap.providers,
             "tasks": snap.tasks,
         });
-        println!("{}", serde_json::to_string_pretty(&payload)?);
-        return Ok(());
+        let formatted = format!("{}\n", serde_json::to_string_pretty(&payload)?);
+        return write_stdout_graceful(&formatted);
     }
 
     tracing::info!(
@@ -234,8 +244,8 @@ pub async fn run_cli() -> Result<()> {
     );
 
     let handoff = run_tui_loop(cli.repo, cli.pillar).await?;
-    if let Some(target) = handoff {
-        execute_foreground_workspaces_open(target)?;
+    if let Some(spec) = handoff {
+        execute_foreground_workspaces_open(spec)?;
     }
     Ok(())
 }
@@ -243,7 +253,7 @@ pub async fn run_cli() -> Result<()> {
 async fn run_tui_loop(
     explicit_repo: Option<PathBuf>,
     explicit_pillar: Option<String>,
-) -> Result<Option<PendingForegroundHandoff>> {
+) -> Result<Option<WorkspaceLaunchSpec>> {
     enable_raw_mode().wrap_err("failed to enable terminal raw mode")?;
     let mut stdout = io::stdout();
     if let Err(err) = execute!(
@@ -273,7 +283,6 @@ async fn run_tui_loop(
 
     let (action_tx, mut action_rx) = mpsc::unbounded_channel::<Action>();
 
-    // Trigger initial asynchronous workspace & pillar discovery without blocking first frame
     spawn_effect(
         Effect::LoadSnapshot {
             explicit_repo,
@@ -286,7 +295,7 @@ async fn run_tui_loop(
     let mut tick_interval = tokio::time::interval(Duration::from_millis(250));
     tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut pending_handoff: Option<PendingForegroundHandoff> = None;
+    let mut pending_handoff: Option<WorkspaceLaunchSpec> = None;
     let mut dirty_frame = true;
 
     let loop_result: Result<()> = async {
@@ -332,17 +341,13 @@ async fn run_tui_loop(
                         Effect::Quit => {
                             return Ok(());
                         }
-                        Effect::OpenTmuxCockpit {
-                            repo_path,
-                            pillar,
-                            set_name,
-                            attach: true,
-                        } => {
-                            pending_handoff = Some(PendingForegroundHandoff {
-                                repo_path,
-                                pillar,
-                                set_name,
-                            });
+                        Effect::SaveTuiPrefs { prefs } => {
+                            if let Err(err) = persist_tui_prefs(&prefs) {
+                                tracing::warn!(error = %err, "failed to persist tui-prefs.json");
+                            }
+                        }
+                        Effect::LaunchWorkspace { spec } if spec.attach => {
+                            pending_handoff = Some(spec);
                             return Ok(());
                         }
                         other => spawn_effect(other, action_tx.clone()),
@@ -377,7 +382,9 @@ fn render_synchronized(
 ) -> Result<()> {
     queue!(terminal.backend_mut(), BeginSynchronizedUpdate)
         .wrap_err("failed to begin DEC ?2026 synchronized update")?;
-    let draw_res = terminal.draw(|frame| ui::draw(frame, state, geom)).map(|_| ());
+    let draw_res = terminal
+        .draw(|frame| ui::draw(frame, state, geom))
+        .map(|_| ());
     let end_res = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
     draw_res.wrap_err("ratatui frame draw failed")?;
     end_res.wrap_err("failed to end DEC ?2026 synchronized update")?;
@@ -402,9 +409,18 @@ fn spawn_effect(effect: Effect, tx: mpsc::UnboundedSender<Action>) {
         }
         Effect::SaveTheme { theme_name } => {
             tokio::spawn(async move {
-                let res = tokio::task::spawn_blocking(move || persist_saved_theme(&theme_name)).await;
+                let res =
+                    tokio::task::spawn_blocking(move || persist_saved_theme(&theme_name)).await;
                 if let Ok(Err(err)) = res {
                     tracing::warn!(error = %err, "failed to persist theme preference");
+                }
+            });
+        }
+        Effect::SaveTuiPrefs { prefs } => {
+            tokio::spawn(async move {
+                let res = tokio::task::spawn_blocking(move || persist_tui_prefs(&prefs)).await;
+                if let Ok(Err(err)) = res {
+                    tracing::warn!(error = %err, "failed to persist tui-prefs.json");
                 }
             });
         }
@@ -454,20 +470,95 @@ fn spawn_effect(effect: Effect, tx: mpsc::UnboundedSender<Action>) {
                 let _ = tx.send(Action::DispatchCompleted(res));
             });
         }
-        Effect::OpenTmuxCockpit {
-            repo_path,
-            pillar,
-            set_name,
-            attach: false,
-        } => {
+        Effect::LaunchWorkspace { spec } if !spec.attach => {
             tokio::spawn(async move {
-                let res =
-                    run_workspaces_open_detached(&repo_path, pillar.as_deref(), set_name.as_deref())
-                        .await;
+                let res = run_workspaces_open_detached(&spec).await;
                 let _ = tx.send(Action::CockpitLaunched(res));
             });
         }
-        Effect::OpenTmuxCockpit { attach: true, .. } | Effect::Quit => {}
+        Effect::CopySessionId { session_id } => {
+            tokio::spawn(async move {
+                let res = copy_to_system_clipboard(&session_id).await;
+                let _ = tx.send(Action::ClipboardCopied(res));
+            });
+        }
+        Effect::KillTmuxSession {
+            tmux_session,
+            session_id,
+        } => {
+            tokio::spawn(async move {
+                let res = kill_tmux_session_async(&tmux_session, &session_id).await;
+                let _ = tx.send(Action::SessionKilled(res));
+            });
+        }
+        Effect::LaunchWorkspace { .. } | Effect::Quit => {}
+    }
+}
+
+async fn copy_to_system_clipboard(session_id: &str) -> std::result::Result<String, String> {
+    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else {
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+            ("pbcopy", &[]),
+        ]
+    };
+
+    let mut last_err = "no clipboard utility found (pbcopy/wl-copy/xclip)".to_string();
+    for &(bin, args) in candidates {
+        let mut child = match TokioCommand::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                last_err = format!("{bin}: {e}");
+                continue;
+            }
+        };
+
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(e) = stdin.write_all(session_id.as_bytes()).await {
+                last_err = format!("{bin} write: {e}");
+                continue;
+            }
+        }
+
+        match child.wait().await {
+            Ok(status) if status.success() => return Ok(session_id.to_string()),
+            Ok(status) => {
+                last_err = format!("{bin} exited with {status}");
+            }
+            Err(e) => {
+                last_err = format!("{bin} wait: {e}");
+            }
+        }
+    }
+    Err(last_err)
+}
+
+async fn kill_tmux_session_async(
+    tmux_session: &str,
+    session_id: &str,
+) -> std::result::Result<String, String> {
+    let out = TokioCommand::new("tmux")
+        .args(["kill-session", "-t", tmux_session])
+        .output()
+        .await
+        .map_err(|e| format!("failed to run tmux kill-session: {e}"))?;
+
+    if out.status.success() {
+        Ok(format!(
+            "Ended live tmux session '{tmux_session}' (saved history for '{session_id}' preserved)."
+        ))
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
 }
 
@@ -613,13 +704,45 @@ fn resolve_aw_binary(bin_name: &str, portable: bool) -> PathBuf {
             return candidate;
         }
     }
-    let home_bin = crate::discovery::home_dir()
-        .join(".local/bin")
-        .join(bin_name);
+    let home_bin = home_dir().join(".local/bin").join(bin_name);
     if home_bin.is_file() {
         return home_bin;
     }
     PathBuf::from(bin_name)
+}
+
+fn enriched_path_env() -> String {
+    let dirs = crate::providers::candidate_bin_dirs(&home_dir());
+    env::join_paths(dirs)
+        .ok()
+        .and_then(|os| os.into_string().ok())
+        .unwrap_or_else(|| env::var("PATH").unwrap_or_default())
+}
+
+fn workspaces_open_supports_modes(open_bin: &Path) -> bool {
+    if let Ok(content) = fs::read_to_string(open_bin) {
+        content.contains("--mode")
+    } else {
+        true
+    }
+}
+
+fn resolve_compatible_args(open_bin: &Path, spec: &WorkspaceLaunchSpec) -> Vec<String> {
+    if workspaces_open_supports_modes(open_bin) {
+        return spec.to_args();
+    }
+    // Pre-install compatibility fallback if workspaces-open has not been upgraded yet
+    let mut fallback = vec![spec.repo_path.display().to_string()];
+    if let Some(ref p) = spec.pillar {
+        fallback.push("--pillar".to_string());
+        fallback.push(p.clone());
+    } else if let Some(ref s) = spec.set_name {
+        fallback.push(s.clone());
+    }
+    if !spec.attach {
+        fallback.push("--no-attach".to_string());
+    }
+    fallback
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -655,10 +778,9 @@ async fn run_dispatch_async(
         objective.to_string(),
     ]);
 
-    // Check whether prompt dispatcher exists; otherwise stage deterministically with --prepare-only
     let prompt_dispatcher = env::var("AW_PROMPT_DISPATCHER")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| crate::discovery::home_dir().join(".local/bin/agent-workspaces-prompt"));
+        .unwrap_or_else(|_| home_dir().join(".local/bin/agent-workspaces-prompt"));
 
     let mut args = base_args.clone();
     let staged_mode = !prompt_dispatcher.is_file();
@@ -667,7 +789,9 @@ async fn run_dispatch_async(
     }
 
     let mut cmd = TokioCommand::new(&aw_bin);
-    cmd.args(&args).current_dir(repo_path);
+    cmd.args(&args)
+        .current_dir(repo_path)
+        .env("PATH", enriched_path_env());
     if let Some(root) = locate_ai_workflows_root() {
         cmd.env("AW_LIB", root.join("lib/core.sh"));
     }
@@ -689,11 +813,13 @@ async fn run_dispatch_async(
             })
         }
     } else if !staged_mode {
-        // Fallback to --prepare-only if live tmux session is not yet open
         let mut prep_args = base_args;
         prep_args.push("--prepare-only".to_string());
         let mut fallback_cmd = TokioCommand::new(&aw_bin);
-        fallback_cmd.args(&prep_args).current_dir(repo_path);
+        fallback_cmd
+            .args(&prep_args)
+            .current_dir(repo_path)
+            .env("PATH", enriched_path_env());
         if let Some(root) = locate_ai_workflows_root() {
             fallback_cmd.env("AW_LIB", root.join("lib/core.sh"));
         }
@@ -702,7 +828,7 @@ async fn run_dispatch_async(
             .await
             .map_err(|e| format!("fallback --prepare-only failed: {e}"))?;
         if prep_out.status.success() {
-            Ok("staged via --prepare-only (open cockpit with Enter/o to launch workers)".to_string())
+            Ok("staged via --prepare-only (press Enter to configure and launch workers)".to_string())
         } else {
             Err(String::from_utf8_lossy(&prep_out.stderr).trim().to_string())
         }
@@ -712,41 +838,67 @@ async fn run_dispatch_async(
 }
 
 async fn run_workspaces_open_detached(
-    repo_path: &Path,
-    pillar: Option<&str>,
-    set_name: Option<&str>,
+    spec: &WorkspaceLaunchSpec,
 ) -> std::result::Result<String, String> {
     let open_bin = resolve_aw_binary("workspaces-open", true);
+    let args = resolve_compatible_args(&open_bin, spec);
     let mut cmd = TokioCommand::new(&open_bin);
-    cmd.arg(repo_path);
-    if let Some(p) = pillar {
-        cmd.arg("--pillar").arg(p);
-    } else if let Some(s) = set_name {
-        cmd.arg(s);
+    cmd.args(&args).env("PATH", enriched_path_env());
+    if let Some(root) = locate_ai_workflows_root() {
+        cmd.env("AW_LIB", root.join("lib/core.sh"));
     }
-    cmd.arg("--no-attach");
 
     let output = cmd
         .output()
         .await
         .map_err(|e| format!("failed to run {}: {e}", open_bin.display()))?;
     if output.status.success() {
-        let target = pillar.or(set_name).unwrap_or("default");
-        Ok(format!("Prepared detached tmux cockpit for '{target}'."))
+        let target = spec
+            .pillar
+            .as_deref()
+            .or(spec.set_name.as_deref())
+            .unwrap_or("default");
+        Ok(format!(
+            "Prepared detached tmux workspace for '{target}' ({} mode).",
+            spec.mode
+        ))
     } else {
         Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
     }
 }
 
-fn execute_foreground_workspaces_open(target: PendingForegroundHandoff) -> Result<()> {
-    let open_bin = resolve_aw_binary("workspaces-open", true);
-    let mut cmd = std::process::Command::new(&open_bin);
-    cmd.arg(&target.repo_path);
-    if let Some(ref p) = target.pillar {
-        cmd.arg("--pillar").arg(p);
-    } else if let Some(ref s) = target.set_name {
-        cmd.arg(s);
+fn execute_foreground_workspaces_open(spec: WorkspaceLaunchSpec) -> Result<()> {
+    if spec.attach_live_only {
+        if let Some(ref tmux_sess) = spec.direct_tmux_session {
+            let check = std::process::Command::new("tmux")
+                .args(["has-session", "-t", tmux_sess])
+                .status();
+            if matches!(check, Ok(st) if st.success()) {
+                let status = if env::var_os("TMUX").is_some() {
+                    std::process::Command::new("tmux")
+                        .args(["switch-client", "-t", tmux_sess])
+                        .status()
+                } else {
+                    std::process::Command::new("tmux")
+                        .args(["attach-session", "-t", tmux_sess])
+                        .status()
+                }
+                .wrap_err_with(|| format!("failed to attach tmux session {tmux_sess}"))?;
+                if status.success() {
+                    return Ok(());
+                }
+            }
+        }
     }
+
+    let open_bin = resolve_aw_binary("workspaces-open", true);
+    let args = resolve_compatible_args(&open_bin, &spec);
+    let mut cmd = std::process::Command::new(&open_bin);
+    cmd.args(&args).env("PATH", enriched_path_env());
+    if let Some(root) = locate_ai_workflows_root() {
+        cmd.env("AW_LIB", root.join("lib/core.sh"));
+    }
+
     let status = cmd
         .status()
         .wrap_err_with(|| format!("failed to launch {}", open_bin.display()))?;
