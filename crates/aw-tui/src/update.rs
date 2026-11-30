@@ -433,25 +433,60 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
             Vec::new()
         }
         Action::PromptKillSession => {
-            if let Some(sess) = state.selected_session().cloned() {
-                if sess.state == SessionLiveness::Live {
-                    if let Some(tmux_session) = sess.tmux_session {
+            if state.active_tab == DetailTab::Sessions {
+                if let Some(sess) = state.selected_session().cloned() {
+                    if sess.state == SessionLiveness::Live {
+                        if let Some(tmux_session) = sess.tmux_session {
+                            state.confirm_kill = ConfirmKillState {
+                                tmux_session,
+                                provider: sess.provider,
+                                session_id: sess.session_id,
+                                target_label: sess.target_label,
+                            };
+                            state.mode = InputMode::ConfirmKillSession;
+                            state.status_banner =
+                                "Confirm ending live tmux session (Enter/y confirm, Esc/n cancel)."
+                                    .to_string();
+                            return Vec::new();
+                        }
+                    }
+                }
+            } else if state.active_tab == DetailTab::Pillars {
+                if let Some(pillar) = state.selected_pillar().cloned() {
+                    if pillar.live_sessions > 0 {
                         state.confirm_kill = ConfirmKillState {
-                            tmux_session,
-                            provider: sess.provider,
-                            session_id: sess.session_id,
-                            target_label: sess.target_label,
+                            tmux_session: format!("workspace:{}", pillar.workspace_id),
+                            provider: format!("{} live pane(s)", pillar.live_sessions),
+                            session_id: pillar.workspace_id.clone(),
+                            target_label: format!("pillar/{}", pillar.name),
+                        };
+                        state.mode = InputMode::ConfirmKillSession;
+                        state.status_banner = format!(
+                            "Confirm ending {} live session(s) for pillar/{} (Enter/y confirm, Esc/n cancel).",
+                            pillar.live_sessions, pillar.name
+                        );
+                        return Vec::new();
+                    }
+                }
+            } else if state.active_tab == DetailTab::Repos {
+                if let Some(ws) = state.selected_worktree_set().cloned() {
+                    if ws.live_sessions > 0 {
+                        state.confirm_kill = ConfirmKillState {
+                            tmux_session: format!("workspace:{}", ws.workspace_id),
+                            provider: format!("{} live pane(s)", ws.live_sessions),
+                            session_id: ws.workspace_id.clone(),
+                            target_label: ws.set_name,
                         };
                         state.mode = InputMode::ConfirmKillSession;
                         state.status_banner =
-                            "Confirm ending live tmux session (Enter/y confirm, Esc/n cancel)."
+                            "Confirm ending live workspace sessions (Enter/y confirm, Esc/n cancel)."
                                 .to_string();
                         return Vec::new();
                     }
                 }
             }
             state.status_banner =
-                "Selected session is not live in tmux (saved history on disk is preserved)."
+                "Selected target has no live tmux session running (saved history on disk is preserved)."
                     .to_string();
             Vec::new()
         }

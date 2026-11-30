@@ -556,6 +556,31 @@ async fn kill_tmux_session_async(
     tmux_session: &str,
     session_id: &str,
 ) -> std::result::Result<String, String> {
+    if let Some(workspace_id) = tmux_session.strip_prefix("workspace:") {
+        let aw_bin = resolve_aw_binary("agent-workspaces", false);
+        let mut cmd = TokioCommand::new(&aw_bin);
+        cmd.args(["end", workspace_id])
+            .stdin(Stdio::null())
+            .env("PATH", enriched_path_env());
+        if let Some(root) = locate_ai_workflows_root() {
+            cmd.env("AW_LIB", root.join("lib/core.sh"));
+        }
+        let out = cmd
+            .output()
+            .await
+            .map_err(|e| format!("failed to run agent-workspaces end: {e}"))?;
+        if out.status.success() {
+            let line = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .last()
+                .unwrap_or("Ended live workspace sessions.")
+                .trim()
+                .to_string();
+            return Ok(line);
+        }
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+
     let out = TokioCommand::new("tmux")
         .args(["kill-session", "-t", tmux_session])
         .output()

@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# Hotkeys & interactive command popup for Agent Workspaces tmux panels (Ctrl-a ? / Ctrl-a x).
+
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+
+hotkey_entries() {
+  cat <<'EOF'
+detach	PANEL	Ctrl-a d	Detach panel (keeps agents running; returns to aw-tui cockpit)
+end	PANEL	Ctrl-a x	End / close all live sessions in this workspace (preserves history)
+sessions	PANEL	Ctrl-a s	Open Session ID browser, copy ID to clipboard, or resume session
+agents	PANEL	Ctrl-a a	Switch slot provider, model, or reasoning effort
+theme	PANEL	Ctrl-a t	Switch panel color theme (23 palettes)
+zoom	PANEL	Ctrl-a z	Zoom / unzoom focused agent pane full-screen
+arrows	PANEL	Ctrl-a Arrows	Move focus between agent panes (or click pane with mouse)
+help	PANEL	Ctrl-a ?	Open this Hotkeys & Command Reference popup
+info	COCKPIT	? or F1	Open full Hotkeys & Command Reference inside aw-tui
+info	COCKPIT	1 / 2 / 3 / 4	Switch aw-tui tabs: [1] Pillars · [2] Repos · [3] Sessions · [4] Tasks
+info	COCKPIT	Enter or o	Open Launch & Session Configurator Modal (Solo / Pair / Grid / Resume)
+info	COCKPIT	a	Quick-attach directly if live panel exists, else open Launch Modal
+info	COCKPIT	x	End live session(s) on selected pillar or session (with confirmation)
+info	COCKPIT	y	Copy selected Session ID to system clipboard
+info	COCKPIT	g	Toggle workspace vs global session scope on [3] Sessions
+info	COCKPIT	/ or Ctrl+P	Fuzzy filter active list via nucleo-matcher
+info	COCKPIT	c / v	Run Hydrogen pillar check (execute) / full verifier (verify)
+info	COCKPIT	d	Open multi-line Task Dispatch Composer
+info	COCKPIT	t / T	Open Theme Picker / cycle next theme
+info	COCKPIT	r	Refresh pillars, sessions, repositories, and tasks
+info	COCKPIT	q	Quit aw-tui window
+EOF
+}
+
+print_reference() {
+  printf 'AGENT WORKSPACES HOTKEYS REFERENCE\n'
+  printf '==============================================================================\n'
+  printf '%-10s %-16s %s\n' "SCOPE" "HOTKEY" "ACTION"
+  printf '%s\n' '------------------------------------------------------------------------------'
+  while IFS=$'\t' read -r _ scope key desc; do
+    printf '%-10s %-16s %s\n' "$scope" "$key" "$desc"
+  done < <(hotkey_entries)
+}
+
+confirm_end_workspace() {
+  local panel_session=${1:-} wid=''
+  if [[ -z $panel_session ]]; then
+    panel_session=$(tmux display-message -p '#S' 2>/dev/null || true)
+  fi
+  if [[ -n $panel_session ]]; then
+    wid=$(tmux show-option -qv -t "$panel_session" @aw_workspace_id 2>/dev/null || true)
+  fi
+  if [[ -z $wid ]]; then
+    printf 'No Agent Workspace ID associated with session: %s\n' "${panel_session:-none}"
+    read -r -p 'Press Enter to close...' _
+    return 0
+  fi
+
+  printf 'End all live tmux sessions for workspace %s?\n' "$wid"
+  printf 'Git worktrees and saved provider Session IDs on disk will be preserved.\n\n'
+  if command -v agent-workspaces >/dev/null 2>&1; then
+    agent-workspaces health "$wid" 2>/dev/null || true
+    printf '\n'
+  fi
+
+  local confirmed=0
+  if command -v gum >/dev/null 2>&1; then
+    gum confirm "End live sessions for $wid?" && confirmed=1 || confirmed=0
+  else
+    local ans=''
+    read -r -p "End live sessions for $wid? [y/N] " ans
+    [[ $ans =~ ^[Yy]$ ]] && confirmed=1 || confirmed=0
+  fi
+
+  if ((confirmed == 1)); then
+    agent-workspaces end "$wid" </dev/null
+  fi
+}
+
+interactive_popup() {
+  local panel_session=${1:-}
+  if [[ -z $panel_session ]]; then
+    panel_session=$(tmux display-message -p '#S' 2>/dev/null || true)
+  fi
+
+  if ! command -v fzf >/dev/null 2>&1; then
+    print_reference
+    printf '\n'
+    read -r -p 'Press Enter to close...' _
+    return 0
+  fi
+
+  local rows=() action scope key desc picked chosen_action
+  while IFS=$'\t' read -r action scope key desc; do
+    rows+=("$(printf '%s\t[%-7s]  %-16s  %s' "$action" "$scope" "$key" "$desc")")
+  done < <(hotkey_entries)
+
+  picked=$(printf '%s\n' "${rows[@]}" | fzf \
+    --delimiter=$'\t' \
+    --with-nth=2 \
+    --layout=reverse \
+    --no-border \
+    --info=inline-right \
+    --highlight-line \
+    --pointer='>' \
+    --prompt='Filter hotkeys > ' \
+    --header='Enter runs PANEL shortcut · Type to search · Esc to close') || return 0
+
+  chosen_action=${picked%%$'\t'*}
+  case "$chosen_action" in
+    detach)
+      tmux detach-client -s "$panel_session" 2>/dev/null || tmux detach-client 2>/dev/null || true
+      ;;
+    end)
+      confirm_end_workspace "$panel_session"
+      ;;
+    sessions)
+      if [[ -x $script_dir/panel-sessions ]]; then
+        exec "$script_dir/panel-sessions" popup "$panel_session"
+      elif command -v panel-sessions >/dev/null 2>&1; then
+        exec panel-sessions popup "$panel_session"
+      fi
+      ;;
+    agents)
+      if command -v agent-workspaces-agents >/dev/null 2>&1; then
+        exec agent-workspaces-agents "$panel_session"
+      fi
+      ;;
+    theme)
+      if [[ -x $script_dir/panel-theme ]]; then
+        exec "$script_dir/panel-theme" choose "$panel_session"
+      elif command -v panel-theme >/dev/null 2>&1; then
+        exec panel-theme choose "$panel_session"
+      fi
+      ;;
+    zoom)
+      tmux resize-pane -Z -t "$panel_session" 2>/dev/null || true
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+}
+
+install_binding() {
+  local self_bin="$script_dir/$(basename "$0")" runner='' existing help_cmd end_cmd
+  if [[ -x $self_bin ]]; then
+    runner=$(printf '%q' "$self_bin")
+  elif [[ -f $self_bin ]]; then
+    runner="bash $(printf '%q' "$self_bin")"
+  elif self_bin=$(command -v panel-help 2>/dev/null || true) && [[ -n $self_bin ]]; then
+    runner=$(printf '%q' "$self_bin")
+  fi
+  [[ -n $runner ]] || return 0
+
+  existing=$(tmux list-keys -T prefix '?' 2>/dev/null || true)
+  if [[ -z $existing || $existing == *list-keys* || $existing == *panel-help* ]]; then
+    help_cmd="display-popup -E -w 98 -h 28 $runner popup '#{session_name}'"
+    tmux bind-key -T prefix '?' if-shell -F '#{==:#{@aw_role},panel}' "$help_cmd" 'list-keys -N'
+  fi
+
+  existing=$(tmux list-keys -T prefix x 2>/dev/null || true)
+  if [[ -z $existing || $existing == *confirm-before* || $existing == *panel-help* ]]; then
+    end_cmd="display-popup -E -w 78 -h 18 $runner end-popup '#{session_name}'"
+    tmux bind-key -T prefix x if-shell -F '#{==:#{@aw_role},panel}' "$end_cmd" 'confirm-before -p "kill-pane #P? (y/n)" kill-pane'
+  fi
+}
+
+cmd=${1:-popup}
+shift || true
+case "$cmd" in
+  popup) interactive_popup "${1:-}" ;;
+  end-popup) confirm_end_workspace "${1:-}" ;;
+  print) print_reference ;;
+  install-binding) install_binding ;;
+  -h|--help|help)
+    printf 'Usage: panel-help [popup [PANEL_SESSION] | end-popup [PANEL_SESSION] | print | install-binding]\n'
+    ;;
+  *)
+    printf 'Unknown panel-help subcommand: %s\n' "$cmd" >&2
+    exit 2
+    ;;
+esac

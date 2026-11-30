@@ -344,6 +344,13 @@ if ((prepare_only == 0 && non_interactive == 0)) && [[ -t 0 && -t 1 ]] && \
             "$theme_bin" apply-saved "$panel_session" || true
           fi
           run_panel_sessions_helper install-binding || true
+  if [[ -x $script_dir/panel-help ]]; then
+    "$script_dir/panel-help" install-binding || true
+  elif [[ -f $script_dir/panel-help ]]; then
+    bash "$script_dir/panel-help" install-binding || true
+  elif command -v panel-help >/dev/null 2>&1; then
+    panel-help install-binding || true
+  fi
           attach_or_switch "$panel_session"
         fi
         existing_inner=$(tmux list-sessions -F $'#{session_name}\t#{@aw_workspace_id}' 2>/dev/null | awk -F '\t' -v id="$workspace_id" '$2==id {print $1; exit}')
@@ -1075,7 +1082,7 @@ if ((is_darwin_panel == 1)); then
   fi
 
   status_left_val=" AW · $repo_name/$set_slug [$launch_mode] "
-  status_right_val=" ^A a agents · ^A s sessions · ^A t theme · ^A z zoom · ^A d detach "
+  status_right_val=" ^A ? hotkeys · ^A s sessions · ^A a agents · ^A t theme · ^A z zoom · ^A x end · ^A d detach "
 
   if ! tmux has-session -t "=$panel_session" 2>/dev/null; then
     for ((index=0; index<${#panel_roles[@]}; index++)); do
@@ -1100,7 +1107,7 @@ if ((is_darwin_panel == 1)); then
         tmux set-option -q -t "$panel_session" status on
         tmux set-option -q -t "$panel_session" status-position bottom
         tmux set-option -q -t "$panel_session" status-left-length 48
-        tmux set-option -q -t "$panel_session" status-right-length 84
+        tmux set-option -q -t "$panel_session" status-right-length 104
         tmux set-option -q -t "$panel_session" status-left "$status_left_val"
         tmux set-option -q -t "$panel_session" status-right "$status_right_val"
         tmux set-window-option -q -t "$panel_session:agents" window-status-format ""
@@ -1144,6 +1151,13 @@ if ((is_darwin_panel == 1)); then
     tmux set-option -q -t "$panel_session" status-right "$status_right_val"
   fi
   run_panel_sessions_helper install-binding || true
+  if [[ -x $script_dir/panel-help ]]; then
+    "$script_dir/panel-help" install-binding || true
+  elif [[ -f $script_dir/panel-help ]]; then
+    bash "$script_dir/panel-help" install-binding || true
+  elif command -v panel-help >/dev/null 2>&1; then
+    panel-help install-binding || true
+  fi
 
   attach_or_switch "$panel_session"
 else

@@ -224,7 +224,17 @@ fn draw_header_bar(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rec
         }
     }
 
-    if area.width >= 86 {
+    if area.width >= 72 {
+        spans.push(Span::raw(" "));
+        let help_style = if state.mode == InputMode::Help {
+            theme.tab_active_style()
+        } else {
+            theme.key_cap_style()
+        };
+        spans.push(Span::styled(" [?] Hotkeys ", help_style));
+    }
+
+    if area.width >= 96 {
         spans.push(Span::styled(" | ", theme.muted_style()));
         let live_style = if live_count > 0 {
             theme.live_style()
@@ -234,7 +244,7 @@ fn draw_header_bar(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rec
         spans.push(Span::styled(format!("LIVE: {live_count}"), live_style));
     }
 
-    if area.width >= 112 {
+    if area.width >= 122 {
         spans.push(Span::styled("  PROVIDERS: ", theme.muted_style()));
         let any_installed = state.providers.iter().any(|p| p.installed);
         for (i, prov) in state.providers.iter().take(4).enumerate() {
@@ -1179,39 +1189,40 @@ fn draw_footer_bars(frame: &mut Frame, state: &AppState, theme: &Theme, area: Re
         rows[0],
     );
 
-    // Row 1: Context-sensitive highlighted key-caps bar
+    // Row 1: Context-sensitive highlighted key-caps bar (`? Hotkeys` pinned first so it never clips)
     let bindings: &[(&str, &str)] = match state.active_tab {
         DetailTab::Pillars | DetailTab::Repos => &[
-            ("Enter", "Configure Launch"),
-            ("a", "Quick Attach"),
+            ("?", "Hotkeys"),
+            ("Enter", "Launch"),
+            ("a", "Attach"),
+            ("x", "End Live"),
             ("/", "Filter"),
-            ("y", "Copy Session ID"),
+            ("y", "Copy SID"),
             ("c/v", "Gate"),
             ("d", "Dispatch"),
-            ("r", "Refresh"),
-            ("?", "Help"),
+            ("t", "Theme"),
             ("q", "Quit"),
         ],
         DetailTab::Sessions => &[
+            ("?", "Hotkeys"),
             ("Enter", "Resume/Attach"),
-            ("o", "Configure Launch"),
-            ("y", "Copy Session ID"),
             ("x", "End Live"),
+            ("y", "Copy SID"),
             ("g", "Scope"),
+            ("o", "Launch"),
             ("/", "Filter"),
             ("r", "Refresh"),
-            ("?", "Help"),
             ("q", "Quit"),
         ],
         DetailTab::Tasks => &[
+            ("?", "Hotkeys"),
             ("d", "Dispatch"),
             ("c", "Check"),
             ("v", "Verify"),
-            ("Enter", "Configure Launch"),
+            ("Enter", "Launch"),
             ("/", "Filter"),
             ("[/]", "Scroll"),
             ("r", "Refresh"),
-            ("?", "Help"),
             ("q", "Quit"),
         ],
     };
@@ -1862,7 +1873,7 @@ fn draw_help_modal(
     theme: &Theme,
     viewport: Rect,
 ) {
-    let modal = centered_modal_rect(viewport, 82, 80, 24, 6);
+    let modal = centered_modal_rect(viewport, 86, 86, 24, 6);
     geom.modal = Some(modal);
     if modal.width == 0 || modal.height == 0 {
         return;
@@ -1871,7 +1882,7 @@ fn draw_help_modal(
 
     if modal.width < 8 || modal.height < 4 {
         frame.render_widget(
-            Paragraph::new(truncate_chars("Help (Esc/F1)", modal.width as usize))
+            Paragraph::new(truncate_chars("Hotkeys (Esc/?)", modal.width as usize))
                 .style(theme.selected_style()),
             modal,
         );
@@ -1881,7 +1892,7 @@ fn draw_help_modal(
     let rows = generate_help_rows();
     let block = Block::default()
         .title(format!(
-            " Keymap Reference ({} bindings auto-generated from KEYMAP) ",
+            " [?] Hotkeys & Command Reference ({} cockpit bindings + Tmux Panel shortcuts) ",
             rows.len()
         ))
         .borders(Borders::ALL)
@@ -1895,35 +1906,103 @@ fn draw_help_modal(
         return;
     }
 
-    let mut lines = Vec::with_capacity(rows.len() + 2);
+    let chunks = if inner.height >= 5 {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(inner)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(0)])
+            .split(inner)
+    };
+
+    let mut lines = Vec::with_capacity(rows.len() + 36);
+    lines.push(Line::from(vec![
+        Span::styled(" QUICK CHEAT SHEET  ", theme.tab_active_style()),
+        Span::raw(" "),
+        Span::styled(" Enter/o ", theme.key_cap_style()),
+        Span::raw(" Launch  "),
+        Span::styled(" a ", theme.key_cap_style()),
+        Span::raw(" Attach  "),
+        Span::styled(" x ", theme.key_cap_style()),
+        Span::raw(" End Live  "),
+        Span::styled(" y ", theme.key_cap_style()),
+        Span::raw(" Copy SID  "),
+        Span::styled(" / ", theme.key_cap_style()),
+        Span::raw(" Filter  "),
+        Span::styled(" q ", theme.key_cap_style()),
+        Span::raw(" Quit"),
+    ]));
+    lines.push(Line::from(""));
+
     lines.push(Line::from(Span::styled(
-        format!(
-            "{:<10} {:<14} {:<12} DESCRIPTION",
-            "MODE", "CATEGORY", "KEY"
-        ),
+        "── INSIDE ACTIVE TMUX AGENT PANEL (Press Ctrl+A, release, then key) ──",
         theme.primary_accent_style(),
     )));
-    lines.push(Line::from(Span::styled(
-        "─".repeat(inner.width as usize),
-        theme.muted_style(),
-    )));
-
-    for r in rows {
+    let tmux_shortcuts: &[(&str, &str)] = &[
+        ("Ctrl+A  ?", "Open Tmux Hotkey Reference & interactive command popup"),
+        ("Ctrl+A  d", "Detach panel (keeps agents running in background; returns to aw-tui)"),
+        ("Ctrl+A  x", "End / close all live sessions in this workspace (preserves history)"),
+        ("Ctrl+A  s", "Open Session ID inspector, copy ID to clipboard, or resume session"),
+        ("Ctrl+A  a", "Switch active slot provider, model, or reasoning effort"),
+        ("Ctrl+A  t", "Switch panel color theme (23 palettes)"),
+        ("Ctrl+A  z", "Zoom / unzoom focused agent pane full-screen"),
+        ("Ctrl+A  Arrows", "Move focus between agent panes (or click with mouse)"),
+    ];
+    for &(k, desc) in tmux_shortcuts {
         lines.push(Line::from(vec![
-            Span::styled(format!("{:<10} ", r.mode), theme.muted_style()),
-            Span::raw(format!("{:<14} ", r.category)),
-            Span::styled(format!("{:<12} ", r.key), theme.primary_accent_style()),
+            Span::raw("  "),
+            Span::styled(format!(" {k:<15} "), theme.key_cap_style()),
+            Span::raw("  "),
+            Span::raw(desc),
+        ]));
+    }
+    lines.push(Line::from(""));
+
+    let mut last_group = String::new();
+    for r in rows {
+        let group = format!("{} :: {}", r.mode, r.category);
+        if group != last_group {
+            if !last_group.is_empty() {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(Span::styled(
+                format!("── {group} ──"),
+                theme.primary_accent_style(),
+            )));
+            last_group = group;
+        }
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(format!(" {:<15} ", r.key), theme.key_cap_style()),
+            Span::raw("  "),
             Span::raw(r.description),
         ]));
     }
 
-    let max_scroll = (lines.len() as u16).saturating_sub(inner.height);
+    let body_area = chunks[0];
+    let max_scroll = (lines.len() as u16).saturating_sub(body_area.height);
     let clamped_scroll = state.help_scroll.min(max_scroll);
 
     let paragraph = Paragraph::new(lines)
         .style(theme.elevated_style())
         .scroll((clamped_scroll, 0));
-    frame.render_widget(paragraph, inner);
+    frame.render_widget(paragraph, body_area);
+
+    if chunks[1].height > 0 {
+        let footer = format!(
+            " Scroll: Up/Down or j/k · PgUp/PgDn ({}/{})   |   Close Hotkeys: [?] / [Esc] / [F1] / [q] ",
+            clamped_scroll,
+            max_scroll
+        );
+        frame.render_widget(
+            Paragraph::new(truncate_chars(&footer, chunks[1].width as usize))
+                .style(theme.selected_style()),
+            chunks[1],
+        );
+    }
 }
 
 fn scroll_window_offset(selected_pos: usize, visible_rows: usize) -> usize {
