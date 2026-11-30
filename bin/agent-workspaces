@@ -994,15 +994,18 @@ PLIST
     ;;
   end)
     workspace_id=${1:?workspace id}
-    aw_workspace_risks "$workspace_id"
+    aw_workspace_risks "$workspace_id" || true
     if command -v gum >/dev/null && [[ -t 0 ]]; then gum confirm "End every $workspace_id session after this warning?" || exit 0; fi
     root=$(aw_workspace_root "$workspace_id" 2>/dev/null || true)
-    [[ -n $root ]] && aw_audit "$root" workspace.end.requested "$(jq -cn --arg id "$workspace_id" '{workspace_id:$id}')" user
-    mapfile -t sessions < <(tmux list-sessions -F $'#{session_name}\t#{@aw_workspace_id}' 2>/dev/null | awk -F '\t' -v id="$workspace_id" '$2==id {print $1}')
-    for session in "${sessions[@]}"; do tmux send-keys -t "$session" C-c 2>/dev/null || true; done
-    sleep 1
-    for session in "${sessions[@]}"; do tmux kill-session -t "$session" 2>/dev/null || true; done
-    "$0" monitor-stop "$workspace_id"
+    [[ -n $root ]] && { aw_audit "$root" workspace.end.requested "$(jq -cn --arg id "$workspace_id" '{workspace_id:$id}')" user || true; }
+    sessions=()
+    while IFS= read -r s; do
+      [[ -n $s ]] && sessions+=("$s")
+    done < <(tmux list-sessions -F $'#{session_name}\t#{@aw_workspace_id}' 2>/dev/null | awk -F '\t' -v id="$workspace_id" '$2==id {print $1}')
+    for session in "${sessions[@]}"; do tmux send-keys -t "=$session" C-c 2>/dev/null || true; done
+    ((${#sessions[@]} == 0)) || sleep 0.25
+    for session in "${sessions[@]}"; do tmux kill-session -t "=$session" 2>/dev/null || true; done
+    "$0" monitor-stop "$workspace_id" || true
     printf 'Ended %s sessions. Worktrees and provider history remain.\n' "${#sessions[@]}"
     ;;
   recover)

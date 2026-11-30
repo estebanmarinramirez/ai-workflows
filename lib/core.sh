@@ -436,17 +436,19 @@ aw_workspace_risks() {
   printf 'Workspace: %s\nActive tasks: %s\nOver budget: %s\n' "$workspace_id" "$task_count" "$overdue_count"
   while IFS=$'\t' read -r session role; do
     [[ -n $session ]] || continue
-    if [[ $role != integration && $role != orchestrator ]] && agent-workspaces-pane-active "$role" "$session" 2>/dev/null; then ((active_agents+=1)); fi
-    worktree=$(tmux display-message -p -t "$session" '#{pane_current_path}' 2>/dev/null)
+    if [[ $role != integration && $role != orchestrator && $role != panel ]] && agent-workspaces-pane-active "$role" "$session" 2>/dev/null; then
+      active_agents=$((active_agents + 1))
+    fi
+    worktree=$(tmux display-message -p -t "=$session" '#{pane_current_path}' 2>/dev/null || true)
     [[ $role == integration && -n $repository ]] && worktree=$repository
-    if git -C "$worktree" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-      branch=$(git -C "$worktree" branch --show-current)
-      dirty=$(git -C "$worktree" status --porcelain | wc -l)
+    if [[ -n $worktree ]] && git -C "$worktree" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      branch=$(git -C "$worktree" branch --show-current 2>/dev/null || true)
+      dirty=$(git -C "$worktree" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
       ahead=0
       if [[ -n $repository && $worktree != "$repository" ]]; then
         ahead=$(git -C "$worktree" rev-list --count "$(git -C "$repository" rev-parse HEAD)..HEAD" 2>/dev/null || printf 0)
       fi
-      session_profile=$(tmux show-option -qv -t "$session" @aw_profile); session_profile=${session_profile:-unknown}
+      session_profile=$(tmux show-option -qv -t "=$session" @aw_profile 2>/dev/null || true); session_profile=${session_profile:-unknown}
       printf '%-12s %-10s %-28s dirty=%s ahead=%s\n' "$role" "$session_profile" "$branch" "$dirty" "$ahead"
     fi
   done < <(tmux list-sessions -F $'#{session_name}\t#{@aw_role}\t#{@aw_workspace_id}' 2>/dev/null | awk -F '\t' -v id="$workspace_id" '$3==id {print $1 "\t" $2}')

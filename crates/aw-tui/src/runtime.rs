@@ -333,10 +333,21 @@ async fn run_tui_loop(
                     }
                 }
                 _ = tick_interval.tick() => {
+                    state.tick_count = state.tick_count.wrapping_add(1);
                     if state.verifier.active_run_id.is_some() {
                         Some(Action::Tick)
                     } else {
-                        state.tick_count = state.tick_count.wrapping_add(1);
+                        if state.mode == crate::action::InputMode::Normal
+                            && state.tick_count.is_multiple_of(12)
+                        {
+                            spawn_effect(
+                                Effect::LoadSnapshot {
+                                    explicit_repo: state.explicit_repo.clone(),
+                                    explicit_pillar: state.explicit_pillar.clone(),
+                                },
+                                action_tx.clone(),
+                            );
+                        }
                         None
                     }
                 }
@@ -557,43 +568,129 @@ async fn kill_tmux_session_async(
     session_id: &str,
 ) -> std::result::Result<String, String> {
     if let Some(workspace_id) = tmux_session.strip_prefix("workspace:") {
-        let aw_bin = resolve_aw_binary("agent-workspaces", false);
-        let mut cmd = TokioCommand::new(&aw_bin);
-        cmd.args(["end", workspace_id])
-            .stdin(Stdio::null())
-            .env("PATH", enriched_path_env());
-        if let Some(root) = locate_ai_workflows_root() {
-            cmd.env("AW_LIB", root.join("lib/core.sh"));
-        }
-        let out = cmd
+        let list_out = TokioCommand::new("tmux")
+            .args(["list-sessions", "-F", "#{session_name}\t#{@aw_workspace_id}"])
             .output()
             .await
-            .map_err(|e| format!("failed to run agent-workspaces end: {e}"))?;
-        if out.status.success() {
-            let line = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .last()
-                .unwrap_or("Ended live workspace sessions.")
-                .trim()
-                .to_string();
-            return Ok(line);
+            .map_err(|e| format!("failed to list tmux sessions: {e}"))?;
+
+        let mut matched: Vec<String> = Vec::new();
+        if list_out.status.success() {
+            for line in String::from_utf8_lossy(&list_out.stdout).lines() {
+                let mut parts = line.split('\t');
+                let s_name = parts.next().unwrap_or("").trim();
+                let s_wid = parts.next().unwrap_or("").trim();
+                if !s_name.is_empty() && s_wid == workspace_id {
+                    matched.push(s_name.to_string());
+                }
+            }
         }
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+
+        for s in &matched {
+            let exact = format!("={s}");
+            let _ = TokioCommand::new("tmux")
+                .args(["send-keys", "-t", &exact, "C-c"])
+                .output()
+                .await;
+        }
+        if !matched.is_empty() {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        let mut killed = 0usize;
+        for s in &matched {
+            let exact = format!("={s}");
+            if let Ok(out) = TokioCommand::new("tmux")
+                .args(["kill-session", "-t", &exact])
+                .output()
+                .await
+            {
+                if out.status.success() {
+                    killed += 1;
+                }
+            }
+        }
+
+        let aw_bin = resolve_aw_binary("agent-workspaces", false);
+        let _ = TokioCommand::new(&aw_bin)
+            .args(["monitor-stop", workspace_id])
+            .stdin(Stdio::null())
+            .env("PATH", enriched_path_env())
+            .output()
+            .await;
+
+        return Ok(format!(
+            "Ended {killed} live tmux session(s) for '{workspace_id}' (worktree and saved Session IDs preserved)."
+        ));
     }
 
+    // Record workspace_id before killing so we can clean up an empty wrapper panel if needed.
+    let exact_target = format!("={tmux_session}");
+    let wid_out = TokioCommand::new("tmux")
+        .args(["show-option", "-qv", "-t", &exact_target, "@aw_workspace_id"])
+        .output()
+        .await
+        .ok();
+    let parent_wid = wid_out
+        .and_then(|o| o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string()))
+        .filter(|s| !s.is_empty());
+
+    let _ = TokioCommand::new("tmux")
+        .args(["send-keys", "-t", &exact_target, "C-c"])
+        .output()
+        .await;
     let out = TokioCommand::new("tmux")
-        .args(["kill-session", "-t", tmux_session])
+        .args(["kill-session", "-t", &exact_target])
         .output()
         .await
         .map_err(|e| format!("failed to run tmux kill-session: {e}"))?;
 
-    if out.status.success() {
-        Ok(format!(
-            "Ended live tmux session '{tmux_session}' (saved history for '{session_id}' preserved)."
-        ))
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
+
+    // If no worker/orchestrator sessions remain for parent_wid, close its empty panel wrapper too.
+    if let Some(ref wid) = parent_wid {
+        if let Ok(rem_out) = TokioCommand::new("tmux")
+            .args([
+                "list-sessions",
+                "-F",
+                "#{session_name}\t#{@aw_workspace_id}\t#{@aw_role}",
+            ])
+            .output()
+            .await
+        {
+            if rem_out.status.success() {
+                let mut workers_left = 0usize;
+                let mut orphan_panels: Vec<String> = Vec::new();
+                for line in String::from_utf8_lossy(&rem_out.stdout).lines() {
+                    let parts: Vec<&str> = line.split('\t').collect();
+                    let s_name = parts.first().copied().unwrap_or("").trim();
+                    let s_wid = parts.get(1).copied().unwrap_or("").trim();
+                    let s_role = parts.get(2).copied().unwrap_or("").trim();
+                    if s_wid == wid && !s_name.is_empty() {
+                        if s_role == "panel" {
+                            orphan_panels.push(s_name.to_string());
+                        } else {
+                            workers_left += 1;
+                        }
+                    }
+                }
+                if workers_left == 0 {
+                    for p in orphan_panels {
+                        let exact_p = format!("={p}");
+                        let _ = TokioCommand::new("tmux")
+                            .args(["kill-session", "-t", &exact_p])
+                            .output()
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(format!(
+        "Ended live tmux session '{tmux_session}' (saved history for '{session_id}' preserved)."
+    ))
 }
 
 async fn run_verifier_async(
@@ -728,6 +825,10 @@ async fn run_verifier_async(
 }
 
 fn resolve_aw_binary(bin_name: &str, portable: bool) -> PathBuf {
+    let home_bin = home_dir().join(".local/bin").join(bin_name);
+    if home_bin.is_file() {
+        return home_bin;
+    }
     if let Some(root) = locate_ai_workflows_root() {
         let candidate = if portable {
             root.join("compat/portable").join(bin_name)
@@ -737,10 +838,6 @@ fn resolve_aw_binary(bin_name: &str, portable: bool) -> PathBuf {
         if candidate.is_file() {
             return candidate;
         }
-    }
-    let home_bin = home_dir().join(".local/bin").join(bin_name);
-    if home_bin.is_file() {
-        return home_bin;
     }
     PathBuf::from(bin_name)
 }
@@ -904,17 +1001,18 @@ async fn run_workspaces_open_detached(
 fn execute_foreground_workspaces_open(spec: WorkspaceLaunchSpec) -> Result<()> {
     if spec.attach_live_only {
         if let Some(ref tmux_sess) = spec.direct_tmux_session {
+            let exact_sess = format!("={tmux_sess}");
             let check = std::process::Command::new("tmux")
-                .args(["has-session", "-t", tmux_sess])
+                .args(["has-session", "-t", &exact_sess])
                 .status();
             if matches!(check, Ok(st) if st.success()) {
                 let status = if env::var_os("TMUX").is_some() {
                     std::process::Command::new("tmux")
-                        .args(["switch-client", "-t", tmux_sess])
+                        .args(["switch-client", "-t", &exact_sess])
                         .status()
                 } else {
                     std::process::Command::new("tmux")
-                        .args(["attach-session", "-t", tmux_sess])
+                        .args(["attach-session", "-t", &exact_sess])
                         .status()
                 }
                 .wrap_err_with(|| format!("failed to attach tmux session {tmux_sess}"))?;
