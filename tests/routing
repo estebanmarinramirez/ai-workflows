@@ -58,6 +58,7 @@ class Routing(unittest.TestCase):
     def test_selective_reviewer_activation_preserves_deferred_verification(self):
         self.config['budget']['enabled']=True;self.config['routing']['mode']='automatic';self.save_config()
         self.quota('grok',.2,limits=[])
+        self.state['roles'].pop('agy', None)
         self.state.update(lead='claude',status='active',transitions=[],template_id='docs')
         for role,row in self.state['roles'].items():
             row['state']='completed' if role=='claude' else 'deferred'
@@ -240,6 +241,7 @@ class Routing(unittest.TestCase):
     def test_disabled_or_unverified_alternative_is_never_selected(self):
         self.quota('codex', 1)
         self.quota('claude', .1, ready=False)
+        self.quota('agy', .1, ready=False)
         self.config['provider_overrides']={'grok':{'enabled':False}}; self.save_config()
         self.assertEqual(self.decision()['action'], 'wait')
 
@@ -260,10 +262,10 @@ class Routing(unittest.TestCase):
     def test_duplicate_slots_share_one_pool_and_load_is_counted(self):
         self.state['roles']['codex-2']={'provider':'codex','state':'deferred'}; self.save_task()
         self.assertEqual(self.router().load_counts()['codex'], 2)
-        self.assertEqual(len(self.router().pools), 3)
+        self.assertEqual(len(self.router().pools), 4)
         self.config['routing']['account_pools']={'codex':'shared','grok':'shared'}; self.save_config()
         self.quota('grok', .8)
-        self.assertEqual(len(self.router().pools), 2)
+        self.assertEqual(len(self.router().pools), 3)
         self.assertEqual(self.router().pools['shared']['remaining'], .2)
         self.assertEqual(self.router().load_counts()['shared'], 3)
 
@@ -419,7 +421,7 @@ class Routing(unittest.TestCase):
 
     def test_collector_attributes_switched_slots_and_orchestrator_to_one_account(self):
         self.state['roles']['codex-2']={'state':'deferred'}; self.save_task()
-        atomic(self.root/'.coordination/agents.json', {'active':{s:{'provider':'grok'} for s in ['codex','claude','grok','codex-2','orchestrator']},'requests':{}})
+        atomic(self.root/'.coordination/agents.json', {'active':{s:{'provider':'grok'} for s in ['agy','codex','claude','grok','codex-2','orchestrator']},'requests':{}})
         self.quota('claude',.9); self.quota('codex',.3); self.quota('grok',.6)
         command=[sys.executable,str(ROOT/'compat/bin/omarchy-agent-usage-workspaces')]
         result=json.loads(subprocess.check_output(command,text=True))

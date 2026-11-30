@@ -1,15 +1,33 @@
 #!/bin/bash
 
 set -euo pipefail
-source "$(dirname "$(realpath "$0")")/../lib/core.sh"
+repo_root=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)
+source "$repo_root/lib/core.sh"
 
 mkdir -p "$AW_DATA_HOME"
 
-# Normalize retired layout labels without replacing any user-owned policy.
+if [[ -f $repo_root/config/providers/agy.json && ! -f $AW_PROVIDER_HOME/agy.json ]]; then
+  mkdir -p "$AW_PROVIDER_HOME"
+  cp "$repo_root/config/providers/agy.json" "$AW_PROVIDER_HOME/agy.json"
+fi
+
+# Normalize retired layout labels and register agy defaults without replacing user-owned policy.
 if [[ -f $AW_CONFIG_FILE ]]; then
   temporary=$(mktemp "$AW_CONFIG_HOME/.config.json.XXXXXX")
-  jq 'if .default_layout == "three-plus-integration" then .default_layout = "three-plus-orchestrator" else . end' \
-    "$AW_CONFIG_FILE" >"$temporary"
+  jq '
+    (if .default_layout == "three-plus-integration" then .default_layout = "three-plus-orchestrator" else . end)
+    | (if (.providers | type) == "array" then
+         if (.providers | index("agy")) == null then .providers = (["agy"] + .providers) else . end
+       else
+         .providers = ["agy", "claude", "codex", "grok"]
+       end)
+    | .model_policy = ((.model_policy // {}) | if has("agy") then . else . + {agy: {model: "claude-sonnet-5-5-high", effort: "high"}} end)
+    | (if (.routing | type) == "object" and (.routing.profiles | type) == "object" then
+         .routing.profiles.simple = ((.routing.profiles.simple // {}) | if has("agy") then . else . + {agy: {model: "gemini-3.8-flash-high", effort: "medium", pressure_effort: "low"}} end)
+         | .routing.profiles.standard = ((.routing.profiles.standard // {}) | if has("agy") then . else . + {agy: {effort: "high", pressure_effort: "medium"}} end)
+         | .routing.profiles.complex = ((.routing.profiles.complex // {}) | if has("agy") then . else . + {agy: {effort: "xhigh", pressure_effort: "high"}} end)
+       else . end)
+  ' "$AW_CONFIG_FILE" >"$temporary"
   mv "$temporary" "$AW_CONFIG_FILE"
 fi
 

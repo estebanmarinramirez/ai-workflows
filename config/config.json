@@ -7,6 +7,10 @@
   "orchestrator_profile": "yolo",
   "model_policy": {
     "quality_tier": "frontier",
+    "agy": {
+      "model": "claude-sonnet-5-5-high",
+      "effort": "high"
+    },
     "claude": {
       "model": "opus",
       "effort": "high"
@@ -115,6 +119,7 @@
     }
   },
   "providers": [
+    "agy",
     "claude",
     "codex",
     "grok"
@@ -133,6 +138,11 @@
     "allowed_models": {},
     "profiles": {
       "simple": {
+        "agy": {
+          "model": "gemini-3.8-flash-high",
+          "effort": "medium",
+          "pressure_effort": "low"
+        },
         "claude": {
           "model": "sonnet",
           "effort": "medium",
@@ -150,6 +160,10 @@
         }
       },
       "standard": {
+        "agy": {
+          "effort": "high",
+          "pressure_effort": "medium"
+        },
         "claude": {
           "effort": "high",
           "pressure_effort": "medium"
@@ -164,6 +178,10 @@
         }
       },
       "complex": {
+        "agy": {
+          "effort": "xhigh",
+          "pressure_effort": "high"
+        },
         "claude": {
           "effort": "xhigh",
           "pressure_effort": "high"

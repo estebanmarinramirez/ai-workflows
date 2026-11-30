@@ -51,9 +51,7 @@
     ],
     "pillar-reader": [
       "--permission-mode",
-      "plan",
-      "--disallowed-tools",
-      "Edit,Write"
+      "plan"
     ]
   },
   "models": [

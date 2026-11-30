@@ -14,7 +14,7 @@ with tempfile.TemporaryDirectory() as directory:
     shutil.copytree(ROOT / 'config', config)
     binaries = base / 'bin'
     binaries.mkdir()
-    for provider in ('claude', 'codex', 'grok'):
+    for provider in ('agy', 'claude', 'codex', 'grok'):
         path = binaries / provider
         path.write_text('#!/bin/sh\nexit 0\n')
         path.chmod(0o755)
@@ -22,6 +22,8 @@ with tempfile.TemporaryDirectory() as directory:
                AW_LIB=str(ROOT / 'lib/core.sh'))
     def cli(*args, check=True):
         return subprocess.run([str(ROOT / 'bin/agent-workspaces'), *args], env=env, text=True, capture_output=True, check=check)
+    assert cli('provider-slots', 'four-windows').stdout.splitlines() == ['agy\tagy', 'claude\tclaude', 'codex\tcodex']
+    cli('provider-disable', 'agy')
     assert cli('provider-slots', 'four-windows').stdout.splitlines() == ['claude\tclaude', 'codex\tcodex', 'grok\tgrok']
     cli('provider-disable', 'grok')
     assert cli('provider-slots', 'four-windows').stdout.splitlines() == ['claude\tclaude', 'codex\tcodex', 'claude-2\tclaude']

@@ -7,46 +7,74 @@ for dependency in mise jq fzf tmux notify-send; do
   command -v "$dependency" >/dev/null 2>&1 || { gum style --foreground=196 "Required command is missing: $dependency"; exit 1; }
 done
 
-provider_root="$HOME/.config/agent-workspaces/providers"
+provider_root="${XDG_CONFIG_HOME:-$HOME/.config}/agent-workspaces/providers"
 state_root="${XDG_STATE_HOME:-$HOME/.local/state}/agent-workspaces"
 mkdir -p "$state_root"
 
-declare -A provider_for=() label_for=() current_for=() latest_for=() active_for=()
+now_iso() {
+  date --iso-8601=seconds 2>/dev/null || date -Iseconds
+}
+
+declare -A provider_for=() label_for=() manager_for=() current_for=() latest_for=() active_for=()
 tools=()
+mise_tools=()
 while IFS= read -r manifest; do
   manager=$(jq -r '.update.manager // empty' "$manifest")
   tool=$(jq -r '.update.tool // empty' "$manifest")
-  [[ $manager == mise && -n $tool ]] || continue
   provider=$(jq -r '.id' "$manifest")
   label=$(jq -r '.label' "$manifest")
-  tools+=("$tool")
-  provider_for["$tool"]=$provider
-  label_for["$tool"]=$label
+  if [[ $manager == mise && -n $tool ]]; then
+    tools+=("$tool")
+    mise_tools+=("$tool")
+    provider_for["$tool"]=$provider
+    label_for["$tool"]=$label
+    manager_for["$tool"]=mise
+  elif [[ $manager == self && -n $tool ]] && command -v "$tool" >/dev/null 2>&1; then
+    tools+=("$tool")
+    provider_for["$tool"]=$provider
+    label_for["$tool"]=$label
+    manager_for["$tool"]=self
+  fi
 done < <(find "$provider_root" -maxdepth 1 -type f -name '*.json' -print | sort)
 
 ((${#tools[@]})) || { gum style --foreground=214 'No provider update managers are configured.'; exit 0; }
 
-installed=$(mise ls --json "${tools[@]}")
-outdated=$(mise outdated --json "${tools[@]}" 2>/dev/null || printf '{}')
+installed='[]'
+outdated='{}'
+if ((${#mise_tools[@]} > 0)); then
+  installed=$(mise ls --json "${mise_tools[@]}")
+  outdated=$(mise outdated --json "${mise_tools[@]}" 2>/dev/null || printf '{}')
+fi
 
 rows=()
-for index in "${!tools[@]}"; do
-  tool=${tools[$index]}
-  current=$(jq -r ".[$index].version // \"not installed\"" <<<"$installed")
-  latest=$(jq -r --arg tool "$tool" '.[$tool].latest // empty' <<<"$outdated")
+mise_index=0
+for tool in "${tools[@]}"; do
   provider=${provider_for[$tool]}
+  manager=${manager_for[$tool]}
   active=$(tmux list-sessions -F $'#{@aw_role}\t#{@aw_provider}' 2>/dev/null | \
     awk -F '\t' -v provider="$provider" '$1==provider || $2==provider {count++} END {print count+0}')
-  current_for["$tool"]=$current
-  latest_for["$tool"]=${latest:-$current}
   active_for["$tool"]=$active
-  if [[ -n $latest ]]; then
-    status="$current → $latest"
+  if [[ $manager == mise ]]; then
+    current=$(jq -r ".[$mise_index].version // \"not installed\"" <<<"$installed")
+    latest=$(jq -r --arg tool "$tool" '.[$tool].latest // empty' <<<"$outdated")
+    mise_index=$((mise_index + 1))
+    current_for["$tool"]=$current
+    latest_for["$tool"]=${latest:-$current}
+    if [[ -n $latest ]]; then
+      status="$current -> $latest"
+      action=update
+    else
+      status="$current · current"
+      action=current
+    fi
   else
-    status="$current · current"
+    current_for["$tool"]=installed
+    latest_for["$tool"]=latest
+    status="installed · self-update ($tool update)"
+    action=update
   fi
   ((active > 0)) && status+=" · $active running"
-  rows+=("$tool"$'\t'"${label_for[$tool]}"$'\t'"$status"$'\t'"$([[ -n $latest ]] && printf update || printf current)")
+  rows+=("$tool"$'\t'"${label_for[$tool]}"$'\t'"$status"$'\t'"$action")
 done
 
 selection=$(printf '%s\n' "${rows[@]}" | fzf \
@@ -83,22 +111,36 @@ gum confirm "$message" || exit 0
 failed=0
 for tool in "${selected_tools[@]}"; do
   provider=${provider_for[$tool]}
+  manager=${manager_for[$tool]}
   before=${current_for[$tool]}
-  gum style --bold "Updating ${label_for[$tool]} · $before → ${latest_for[$tool]}"
-  # A running provider may lazily spawn helpers from its exact installation
-  # directory long after the top-level CLI starts. Keep the prior version so
-  # an update cannot break an active agent turn (Codex code-mode-host is one
-  # concrete example). Mise can prune it after sessions have been restarted.
-  if mise upgrade "$tool" --yes --no-prune; then
-    after=$(mise ls --json "$tool" | jq -r '.[0].version')
-    jq -cn --arg at "$(date --iso-8601=seconds)" --arg provider "$provider" --arg manager mise \
-      --arg from "$before" --arg to "$after" '{at:$at,provider:$provider,manager:$manager,from:$from,to:$to,status:"completed"}' \
-      >>"$state_root/provider-updates.jsonl"
+  gum style --bold "Updating ${label_for[$tool]} · $before -> ${latest_for[$tool]}"
+  if [[ $manager == mise ]]; then
+    # A running provider may lazily spawn helpers from its exact installation
+    # directory long after the top-level CLI starts. Keep the prior version so
+    # an update cannot break an active agent turn (Codex code-mode-host is one
+    # concrete example). Mise can prune it after sessions have been restarted.
+    if mise upgrade "$tool" --yes --no-prune; then
+      after=$(mise ls --json "$tool" | jq -r '.[0].version')
+      jq -cn --arg at "$(now_iso)" --arg provider "$provider" --arg manager mise \
+        --arg from "$before" --arg to "$after" '{at:$at,provider:$provider,manager:$manager,from:$from,to:$to,status:"completed"}' \
+        >>"$state_root/provider-updates.jsonl"
+    else
+      failed=1
+      jq -cn --arg at "$(now_iso)" --arg provider "$provider" --arg manager mise \
+        --arg from "$before" '{at:$at,provider:$provider,manager:$manager,from:$from,status:"failed"}' \
+        >>"$state_root/provider-updates.jsonl"
+    fi
   else
-    failed=1
-    jq -cn --arg at "$(date --iso-8601=seconds)" --arg provider "$provider" --arg manager mise \
-      --arg from "$before" '{at:$at,provider:$provider,manager:$manager,from:$from,status:"failed"}' \
-      >>"$state_root/provider-updates.jsonl"
+    if "$tool" update; then
+      jq -cn --arg at "$(now_iso)" --arg provider "$provider" --arg manager self \
+        --arg from "$before" --arg to updated '{at:$at,provider:$provider,manager:$manager,from:$from,to:$to,status:"completed"}' \
+        >>"$state_root/provider-updates.jsonl"
+    else
+      failed=1
+      jq -cn --arg at "$(now_iso)" --arg provider "$provider" --arg manager self \
+        --arg from "$before" '{at:$at,provider:$provider,manager:$manager,from:$from,status:"failed"}' \
+        >>"$state_root/provider-updates.jsonl"
+    fi
   fi
 done
 

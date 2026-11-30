@@ -56,15 +56,19 @@ while :; do
     if [[ $selected != 'Next workflow (default lead)' ]]; then task_args=(--task "$root/.coordination/${selected%%$'\t'*}"); fi
   fi
   provider=$(agent-workspaces available-providers | gum choose --header="Provider for $role") || continue
-  model_default=$(jq -r --arg provider "$provider" --arg role "$role" 'if $role=="orchestrator" and $provider==.orchestrator_provider then .orchestrator_model else .model_policy[$provider].model end // empty' "$config")
+  model_default=$(jq -r --arg provider "$provider" --arg role "$role" 'if $role=="orchestrator" and $provider==.orchestrator_provider then .orchestrator_model else .model_policy[$provider].model end // empty' "$config" 2>/dev/null || true)
+  if [[ -z $model_default && $provider == agy ]]; then model_default=claude-sonnet-5-5-high; fi
   models=$(agent-workspaces models "$provider") || continue
   model=$(printf '%s\n' "$model_default" "$models" 'Custom model…' | awk 'NF && !seen[$0]++' | gum choose --header='Model (account access may vary)' --selected="$model_default") || continue
   if [[ $model == 'Custom model…' ]]; then
     model=$(gum input --header='Model' --value="$model_default") || continue
   fi
-  mapfile -t efforts < <(agent-workspaces models "$provider" --efforts "$model")
+  efforts=()
+  while IFS= read -r effort_item; do
+    [[ -n $effort_item ]] && efforts+=("$effort_item")
+  done < <(agent-workspaces models "$provider" --efforts "$model")
   ((${#efforts[@]})) || continue
-  effort=$(printf '%s\n' "${efforts[@]}" | gum choose --header='Reasoning effort' --selected="$(jq -r --arg provider "$provider" '.model_policy[$provider].effort // "high"' "$config")") || continue
+  effort=$(printf '%s\n' "${efforts[@]}" | gum choose --header='Reasoning effort' --selected="$(jq -r --arg provider "$provider" '.model_policy[$provider].effort // "high"' "$config" 2>/dev/null || printf high)") || continue
   if [[ $role == lead && ${#task_args[@]} == 0 ]]; then
     when=next-task
   else

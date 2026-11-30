@@ -11,7 +11,8 @@ class_prefix=${8:-}
 workspace_id=${9:-}
 profile=${AW_PERMISSION_PROFILE:-trusted}
 provider=${AW_AGENT_PROVIDER:-$role}
-configured_orchestrator=$(jq -r '.orchestrator_provider // "codex"' "$HOME/.config/agent-workspaces/config.json")
+config_file="${XDG_CONFIG_HOME:-$HOME/.config}/agent-workspaces/config.json"
+configured_orchestrator=$(jq -r '.orchestrator_provider // "codex"' "$config_file")
 if [[ $role == orchestrator ]]; then
   provider=$configured_orchestrator
   if ! agent-workspaces available-providers | grep -qx "$provider"; then
@@ -19,7 +20,7 @@ if [[ $role == orchestrator ]]; then
   fi
   [[ -n $provider ]] || { printf 'No enabled provider is installed.\n' >&2; exit 1; }
 fi
-[[ $role == orchestrator ]] && profile=$(jq -r '.orchestrator_profile // "trusted"' "$HOME/.config/agent-workspaces/config.json")
+[[ $role == orchestrator ]] && profile=$(jq -r '.orchestrator_profile // "trusted"' "$config_file")
 provider=$(agent-workspaces role-provider "$provider" "$role" "$workspace_id")
 worker_env=''
 if [[ $role != orchestrator && $role != integration ]] && command -v sccache >/dev/null 2>&1; then
@@ -56,7 +57,7 @@ case "$role" in
     welcome="Read snapshot.md, introduce yourself as this workspace's Orchestrator, summarize the active workflow in a few lines, and ask what the user wants to coordinate."
     directory_access=''
     remote_control=''
-    [[ $provider == codex || $provider == claude ]] && directory_access="--add-dir $(printf %q "$coordination_dir")"
+    [[ $provider == agy || $provider == codex || $provider == claude ]] && directory_access="--add-dir $(printf %q "$coordination_dir")"
     [[ $provider == claude ]] && remote_control="--remote-control $(printf %q "Workspaces · $set_slug")"
     fresh="$monitor AW_WORKSPACE_ID=$(printf %q "$workspace_id") $(agent-workspaces provider-command "$provider" fresh "$profile" '' '' orchestrator "$workspace_id") $remote_control $directory_access $(printf %q "$welcome")"
     provider_session_id=$(tmux show-option -qv -t "$session" @aw_provider_session_id 2>/dev/null)
@@ -79,6 +80,7 @@ if tmux has-session -t "$session" 2>/dev/null; then
       [[ $was_started == true ]] && relaunch=$(agent-workspaces resume-command "$resume" "$fresh")
       tmux send-keys -t "$pane" -l -- "$relaunch"
       tmux send-keys -t "$pane" Enter
+      (sleep 4; agent-workspaces remember-session "$session" "$provider" "$directory" >/dev/null 2>&1 || true) >/dev/null 2>&1 &
     fi
   fi
   exec tmux attach-session -t "$session"
@@ -96,6 +98,7 @@ if [[ $role != integration ]]; then
   # session remains available for review and manual relaunching.
   post_launch="$launch; agent-workspaces remember-session $(printf %q "$session") $(printf %q "$provider") $(printf %q "$directory") >/dev/null 2>&1 || true; exec bash"
   tmux new-session -d -s "$session" -c "$directory" bash -lc "$post_launch"
+  (sleep 4; agent-workspaces remember-session "$session" "$provider" "$directory" >/dev/null 2>&1 || true) >/dev/null 2>&1 &
 else
   tmux new-session -d -s "$session" -c "$directory"
 fi

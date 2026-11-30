@@ -5,30 +5,56 @@ repository=${2:-}
 
 [[ -d $repository ]] || exit 0
 repo_name=$(basename "$repository")
-repo_common_dir=$(cd "$repository" && realpath "$(git rev-parse --git-common-dir 2>/dev/null)") || exit 0
-repo_hash=$(printf '%s' "$repo_common_dir" | sha256sum | cut -c1-10)
-managed_root="$HOME/.local/share/agent-workspaces/$repo_name-$repo_hash"
-mapfile -t configured_agents < <(agent-workspaces provider-slots 2>/dev/null | cut -f1)
+git_common_raw=$(git -C "$repository" rev-parse --git-common-dir 2>/dev/null) || exit 0
+[[ $git_common_raw == /* ]] || git_common_raw="$repository/$git_common_raw"
+repo_common_dir=$(cd "$git_common_raw" 2>/dev/null && pwd -P) || exit 0
+repo_hash=$(printf '%s' "$repo_common_dir" | (sha256sum 2>/dev/null || shasum -a 256) | cut -c1-10)
+data_home="${XDG_DATA_HOME:-$HOME/.local/share}/agent-workspaces"
+managed_root="$data_home/$repo_name-$repo_hash"
+
+configured_agents=()
+while IFS= read -r slot_name; do
+  [[ -n $slot_name ]] && configured_agents+=("$slot_name")
+done < <(agent-workspaces provider-slots 2>/dev/null | cut -f1)
+
+capitalize() {
+  local word=${1:-}
+  [[ -n $word ]] || return 0
+  printf '%s%s' "$(printf '%s' "${word:0:1}" | tr '[:lower:]' '[:upper:]')" "${word:1}"
+}
 
 status_text() {
   local path=$1 changes
-  changes=$(git -C "$path" status --porcelain 2>/dev/null | wc -l)
+  changes=$(git -C "$path" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
   if ((changes > 0)); then printf '%s changed' "$changes"; else printf 'clean'; fi
 }
 
 print_agent_set() {
-  local set_path=$1 set_name agent path branch marker
+  local set_path=$1 set_name agent path branch marker session_prefix session sid extra
   set_name=$(basename "$set_path")
+  session_prefix=$(sed -E 's/[^[:alnum:]_-]+/-/g' <<<"aw-$repo_hash-$repo_name-$set_name" | cut -c1-80)
   printf '▾ %s\n' "$set_name"
-  local last_agent=${configured_agents[-1]}
-  for agent in "${configured_agents[@]}"; do
+  local roles=()
+  if [[ -f $set_path/workspace.json ]]; then
+    while IFS= read -r r_name; do
+      [[ -n $r_name ]] && roles+=("$r_name")
+    done < <(jq -r '.agents[]?.role // empty' "$set_path/workspace.json" 2>/dev/null)
+  fi
+  ((${#roles[@]} > 0)) || roles=("${configured_agents[@]}")
+  ((${#roles[@]} > 0)) || return 0
+  local last_agent=${roles[$((${#roles[@]} - 1))]}
+  for agent in "${roles[@]}"; do
     path="$set_path/$agent"
     [[ $agent == "$last_agent" ]] && marker='└─' || marker='├─'
+    session=$(sed -E 's/[^[:alnum:]_.-]+/-/g' <<<"$session_prefix-$agent" | cut -c1-100)
+    sid=$(tmux show-option -qv -t "$session" @aw_provider_session_id 2>/dev/null || true)
+    extra=''
+    [[ -n $sid ]] && extra=" · sid:${sid:0:12}"
     if git -C "$path" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
       branch=$(git -C "$path" branch --show-current 2>/dev/null)
-      printf '  %s %-7s  %-32s  %s\n' "$marker" "${agent^}" "${branch:-detached}" "$(status_text "$path")"
+      printf '  %s %-7s  %-32s  %s%s\n' "$marker" "$(capitalize "$agent")" "${branch:-detached}" "$(status_text "$path")" "$extra"
     else
-      printf '  %s %-7s  missing\n' "$marker" "${agent^}"
+      printf '  %s %-7s  missing%s\n' "$marker" "$(capitalize "$agent")" "$extra"
     fi
   done
 }
@@ -40,7 +66,10 @@ case "$mode" in
     printf '%s · %s\n\n' "${branch:-detached}" "$(status_text "$repository")"
 
     printf '\033[1mGit worktrees\033[0m\n'
-    mapfile -t worktree_paths < <(git -C "$repository" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+    worktree_paths=()
+    while IFS= read -r wt_line; do
+      [[ -n $wt_line ]] && worktree_paths+=("$wt_line")
+    done < <(git -C "$repository" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
     if ((${#worktree_paths[@]} == 0)); then
       printf '└─ none\n'
     else
@@ -54,7 +83,7 @@ case "$mode" in
     fi
 
     printf '\n\033[1mAgent worktree sets\033[0m\n'
-    if [[ -d $managed_root ]] && find "$managed_root" -mindepth 1 -maxdepth 1 -type d -print -quit | grep -q .; then
+    if [[ -d $managed_root ]] && find "$managed_root" -mindepth 1 -maxdepth 1 -type d -print -quit 2>/dev/null | grep -q .; then
       while IFS= read -r set_path; do print_agent_set "$set_path"; done < <(
         find "$managed_root" -mindepth 1 -maxdepth 1 -type d -print 2>/dev/null | sort
       )
@@ -69,7 +98,7 @@ case "$mode" in
       printf 'Creates %s isolated Git worktrees:\n' "${#configured_agents[@]}"
       for index in "${!configured_agents[@]}"; do
         [[ $index == $((${#configured_agents[@]} - 1)) ]] && marker='└─' || marker='├─'
-        printf '%s %s\n' "$marker" "${configured_agents[$index]^}"
+        printf '%s %s\n' "$marker" "$(capitalize "${configured_agents[$index]}")"
       done
       printf '\n'
       printf 'Each agent receives its own branch, persistent tmux session,\n'
@@ -86,16 +115,33 @@ case "$mode" in
     session_prefix=$(sed -E 's/[^[:alnum:]_-]+/-/g' <<<"aw-$repo_hash-$repo_name-$set_slug" | cut -c1-80)
     live=0
     attached=0
-    session_agents=("${configured_agents[@]}" integration)
+    session_agents=("${configured_agents[@]}" orchestrator integration)
+    if [[ -f $managed_root/$set_slug/workspace.json ]]; then
+      session_agents=()
+      while IFS= read -r r_name; do
+        [[ -n $r_name ]] && session_agents+=("$r_name")
+      done < <(jq -r '.agents[]?.role // empty' "$managed_root/$set_slug/workspace.json" 2>/dev/null)
+      session_agents+=(orchestrator integration)
+    fi
+    session_id_lines=()
     for agent in "${session_agents[@]}"; do
       session=$(sed -E 's/[^[:alnum:]_.-]+/-/g' <<<"$session_prefix-$agent" | cut -c1-100)
       if tmux has-session -t "$session" 2>/dev/null; then
         ((live++))
         count=$(tmux display-message -p -t "$session:" '#{session_attached}' 2>/dev/null || printf 0)
         ((count > 0)) && ((attached++))
+        prov=$(tmux show-option -qv -t "$session" @aw_provider 2>/dev/null || true)
+        sid=$(tmux show-option -qv -t "$session" @aw_provider_session_id 2>/dev/null || true)
+        if [[ -n $sid ]]; then
+          session_id_lines+=("  ${prov:-$agent} ($agent): $sid")
+        fi
       fi
     done
     printf '\nSessions: %s/%s live · %s attached\n' "$live" "${#session_agents[@]}" "$attached"
+    if ((${#session_id_lines[@]} > 0)); then
+      printf 'Provider Session IDs:\n'
+      printf '%s\n' "${session_id_lines[@]}"
+    fi
     if ((live == 0)); then
       printf 'Opening this set restores saved agent conversations when available.\n'
     elif ((attached < live)); then

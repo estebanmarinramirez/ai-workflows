@@ -143,7 +143,10 @@ case "$cmd" in
   provider-slots)
     layout=${1:-$(jq -r '.default_layout // "adaptive-grid"' "$AW_CONFIG_FILE")}
     case "$layout" in adaptive-grid|three-plus-orchestrator|four-windows) ;; *) aw_die "unknown layout: $layout" ;; esac
-    mapfile -t configured_providers < <(jq -r '(.worker_providers // .providers)[]' "$AW_CONFIG_FILE" | awk 'NF && !seen[$0]++')
+    configured_providers=()
+    while IFS= read -r _prov_line; do
+      [[ -n $_prov_line ]] && configured_providers+=("$_prov_line")
+    done < <(jq -r '(.worker_providers // .providers)[]' "$AW_CONFIG_FILE" | awk 'NF && !seen[$0]++')
     providers=()
     for provider in "${configured_providers[@]}"; do
       aw_provider_available "$provider" && providers+=("$provider")
@@ -211,24 +214,16 @@ case "$cmd" in
     exec python3 "$catalog_script" "$@"
     ;;
   discover-session)
-    provider=${1:?provider}; directory=${2:?directory}; found=''
+    provider=${1:?provider}; directory=${2:?directory}; preferred=${3:-}
     case "$provider" in
-      claude)
-        while IFS= read -r file; do
-          found=$(jq -rs --arg cwd "$directory" '[.[]|select(.cwd==$cwd and (.sessionId//"")!="")|.sessionId][0]//empty' "$file" 2>/dev/null)
-          [[ -n $found ]] && break
-        done < <(find "$HOME/.claude/projects" -type f -name '*.jsonl' -printf '%T@ %p\n' 2>/dev/null | sort -nr | cut -d' ' -f2-)
-        ;;
-      codex)
-        found=$(python3 "$AW_SESSION_HELPER" "$directory")
-        ;;
-      grok)
-        encoded=${directory//\//%2F}; session_root="$HOME/.grok/sessions/$encoded"
-        [[ -d $session_root ]] && found=$(find "$session_root" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %f\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)
-        ;;
+      agy|claude|codex|grok) ;;
       *) aw_die "unknown provider: $provider" ;;
     esac
-    [[ -n $found ]] && printf '%s\n' "$found"
+    found=$(python3 "$AW_SESSION_HELPER" discover "$provider" "$directory" "$preferred")
+    if [[ -n $found ]]; then printf '%s\n' "$found"; fi
+    ;;
+  sessions-list)
+    exec python3 "$AW_SESSION_HELPER" list "$@"
     ;;
   remember-session)
     session=${1:?tmux session}; provider=${2:?provider}; directory=${3:?directory}
@@ -764,7 +759,8 @@ PLIST
       worktree=$(jq -r --arg role "$role" '.roles[$role].worktree' "$state")
       fallback=$(tmux show-option -qv -t "$session" @aw_provider); fallback=${fallback:-$(jq -r --arg role "$role" ' .roles[$role].provider // $role' "$state")}
       provider=$(aw_role_provider "$fallback" "$role" "$workspace_id")
-      case "$provider" in claude) guide="$task/instructions/CLAUDE.md" ;; codex) guide="$task/instructions/AGENTS.md" ;; grok) guide="$task/instructions/GROK.md" ;; *) guide="$task/PROTOCOL.md" ;; esac
+      case "$provider" in claude) guide="$task/instructions/CLAUDE.md" ;; agy|codex) guide="$task/instructions/AGENTS.md" ;; grok) guide="$task/instructions/GROK.md" ;; *) guide="$task/PROTOCOL.md" ;; esac
+      [[ -f $guide ]] || guide="$task/PROTOCOL.md"
       instruction="The implementation lead has published an immutable artifact. Read $task/PROTOCOL.md, $guide, $task/task.md, and the lead status in $lead_status. Review only the task-scoped lead commits. Work only in $worktree. Consolidate findings into one report; do not create follow-up workflows. Record status with agent-workspaces status --task '$task' --role '$role'."
       printf '%s' "$instruction" | "$0" measurement context "$task" --role "$role" --session "$session" >/dev/null
       buffer="aw-review-$$-$role"; tmux set-buffer -b "$buffer" -- "$instruction"; tmux paste-buffer -b "$buffer" -t "$pane"; sleep 0.35; tmux send-keys -t "$pane" Enter
@@ -794,7 +790,8 @@ PLIST
     lead_status=$(jq -r --arg lead "$lead" '.roles[$lead].status_json // .roles[$lead].status_file // empty' "$state")
     worktree=$(jq -r --arg role "$role" '.roles[$role].worktree' "$state")
     provider=$(aw_role_provider "$provider" "$role" "$workspace_id")
-    case "$provider" in claude) guide="$task/instructions/CLAUDE.md" ;; codex) guide="$task/instructions/AGENTS.md" ;; grok) guide="$task/instructions/GROK.md" ;; *) guide="$task/PROTOCOL.md" ;; esac
+    case "$provider" in claude) guide="$task/instructions/CLAUDE.md" ;; agy|codex) guide="$task/instructions/AGENTS.md" ;; grok) guide="$task/instructions/GROK.md" ;; *) guide="$task/PROTOCOL.md" ;; esac
+    [[ -f $guide ]] || guide="$task/PROTOCOL.md"
     instruction="Retry the same assigned workflow after an infrastructure failure; do not create a new workflow. Read $task/PROTOCOL.md, $guide, $task/task.md, and the lead status in $lead_status. Review only the task-scoped lead commits. Work only in $worktree. Consolidate findings into one report and record status with agent-workspaces status --task '$task' --role '$role'."
     "$0" measurement sync "$task" --role "$role" >/dev/null
     "$0" measurement preflight "$task" --role "$role" >/dev/null

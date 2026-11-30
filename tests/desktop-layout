@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory() as directory:
     shutil.copytree(ROOT / 'config', config)
     (workspace / 'workspace.json').write_text(json.dumps({'workspace_id': f'{repo_hash}:test', 'profile': 'safe', 'layout': 'four-windows'}))
     prefix = f'org.omarchy.agentworkspaces.r{repo_hash}.stest'
-    roles = ['claude', 'codex', 'grok', 'orchestrator']
+    roles = ['agy', 'claude', 'codex', 'orchestrator']
     clients = [{'class': f'{prefix}.{role}', 'initialClass': f'{prefix}.{role}', 'address': f'0x{i+1}',
                 'workspace': {'id': 6}, 'floating': True} for i, role in enumerate(roles)]
     (base / 'clients.json').write_text(json.dumps(clients))
@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as directory:
         path = binaries / name
         path.write_text(source)
         path.chmod(0o755)
-    for name in ('gum', 'fzf', 'pstree', 'omarchy-restart-gum', 'omarchy-agent-pane', 'omarchy-agent-pane-active', 'omarchy-agent-grid-preview', 'claude', 'codex', 'grok'):
+    for name in ('gum', 'fzf', 'pstree', 'omarchy-restart-gum', 'omarchy-agent-pane', 'omarchy-agent-pane-active', 'omarchy-agent-grid-preview', 'agy', 'claude', 'codex', 'grok'):
         stub(name, '#!/bin/sh\nexit 0\n')
     stub('omarchy-restart-gum', '#!/bin/sh\ntrue\n')
     stub('xdg-terminal-exec', '#!/bin/sh\nprintf "ghostty\\n"\n')

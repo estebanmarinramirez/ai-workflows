@@ -59,7 +59,7 @@ def deliver(path, cli):
                 state['status']='dispatching';state['dispatch']={'waiting':[],'sent':[],'started_at':now()};atomic(path/'state.json',state)
             for slot in slots:
                 provider=router.current(slot,state,router.store.load())['provider']
-                guide={'codex':'AGENTS.md','claude':'CLAUDE.md','grok':'GROK.md'}[provider]
+                guide={'agy':'AGENTS.md','codex':'AGENTS.md','claude':'CLAUDE.md','grok':'GROK.md'}.get(provider,'AGENTS.md')
                 prompt=(f'Read {path}/PROTOCOL.md, {path}/instructions/{guide}, and {path}/task.md. '
                         f'Follow your {slot} assignment; work only in {state["roles"][slot]["worktree"]}. '
                         f'Record state with agent-workspaces status --task {str(path)!r} --role {slot!r} '

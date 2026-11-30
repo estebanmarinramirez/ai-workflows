@@ -1,0 +1,146 @@
+{
+  "schema_version": 1,
+  "id": "agy",
+  "label": "Antigravity (agy)",
+  "executable": "agy",
+  "process_pattern": "agy",
+  "update": {
+    "manager": "self",
+    "tool": "agy"
+  },
+  "fresh": [
+    "agy",
+    "--model",
+    "claude-sonnet-5-5-high"
+  ],
+  "resume": [
+    "agy",
+    "--resume",
+    "{session_id}",
+    "--model",
+    "claude-sonnet-5-5-high"
+  ],
+  "continue": [
+    "agy",
+    "--continue",
+    "--model",
+    "claude-sonnet-5-5-high"
+  ],
+  "profiles": {
+    "safe": [
+      "--mode",
+      "plan",
+      "--sandbox"
+    ],
+    "trusted": [
+      "--mode",
+      "accept-edits"
+    ],
+    "yolo": [
+      "--dangerously-skip-permissions"
+    ],
+    "pillar-writer": [
+      "--mode",
+      "accept-edits"
+    ],
+    "pillar-reader": [
+      "--mode",
+      "plan",
+      "--sandbox"
+    ]
+  },
+  "models": [
+    {
+      "id": "claude-sonnet-5-5-high",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "claude-opus-5-5-high",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gemini-4-hydrogen-high",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gemini-4-neon-high",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gemini-4-carbon-high",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gemini-4-argon-high",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gemini-3.8-flash-high",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gemini-pro-orchestrator",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gpt-oss-120b-medium",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    }
+  ],
+  "catalog_reviewed_at": "2026-11-30",
+  "repository": "https://antigravity.google"
+}

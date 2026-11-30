@@ -34,7 +34,7 @@ cp "$root/config/providers"/*.json "$fixture/config/agent-workspaces/providers/"
 cp "$root/config/config.json" "$fixture/config/agent-workspaces/config.json"
 export HOME="$fixture/home" XDG_CONFIG_HOME="$fixture/config" XDG_DATA_HOME="$fixture/data" XDG_STATE_HOME="$fixture/data-state"
 mkdir -p "$fixture/bin"
-for provider in claude codex grok; do
+for provider in agy claude codex grok; do
   printf '#!/bin/bash\nexit 0\n' >"$fixture/bin/$provider"
   chmod +x "$fixture/bin/$provider"
 done
@@ -47,8 +47,8 @@ mv "$fixture/config/agent-workspaces/config.tmp" "$fixture/config/agent-workspac
 AW_LIB="$root/lib/core.sh" "$root/packaging/migrate" >/dev/null
 [[ $(jq -r '.default_layout + ":" + .custom_setting' "$fixture/config/agent-workspaces/config.json") == three-plus-orchestrator:kept ]] || { printf 'not ok - retired layout config migration\n'; failures=$((failures+1)); }
 
-[[ $(AW_LIB="$root/lib/core.sh" "$root/bin/agent-workspaces" available-providers | paste -sd ',') == claude,codex,grok ]] || { printf 'not ok - available provider discovery\n'; failures=$((failures+1)); }
-jq '.provider_overrides.grok.enabled=false' "$fixture/config/agent-workspaces/config.json" >"$fixture/config/agent-workspaces/config.tmp" && mv "$fixture/config/agent-workspaces/config.tmp" "$fixture/config/agent-workspaces/config.json"
+[[ $(AW_LIB="$root/lib/core.sh" "$root/bin/agent-workspaces" available-providers | paste -sd ',') == agy,claude,codex,grok ]] || { printf 'not ok - available provider discovery\n'; failures=$((failures+1)); }
+jq '.provider_overrides.agy.enabled=false | .provider_overrides.grok.enabled=false' "$fixture/config/agent-workspaces/config.json" >"$fixture/config/agent-workspaces/config.tmp" && mv "$fixture/config/agent-workspaces/config.tmp" "$fixture/config/agent-workspaces/config.json"
 [[ $(AW_LIB="$root/lib/core.sh" "$root/bin/agent-workspaces" available-providers | paste -sd ',') == claude,codex ]] || { printf 'not ok - disabled provider fallback\n'; failures=$((failures+1)); }
 jq '.provider_overrides.claude.enabled=false' "$fixture/config/agent-workspaces/config.json" >"$fixture/config/agent-workspaces/config.tmp" && mv "$fixture/config/agent-workspaces/config.tmp" "$fixture/config/agent-workspaces/config.json"
 [[ $(AW_LIB="$root/lib/core.sh" "$root/bin/agent-workspaces" provider-slots) == $'codex\tcodex' ]] || { printf 'not ok - solo provider uses one canonical slot\n'; failures=$((failures+1)); }

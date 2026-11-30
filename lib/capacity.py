@@ -35,7 +35,7 @@ def provider_for_slot(root, slot, task=None, config=None):
     if not provider and slot == 'orchestrator':
         provider = (config or {}).get('orchestrator_provider', 'codex')
     if not provider:
-        configured = (config or {}).get('providers', ['claude', 'codex', 'grok'])
+        configured = (config or {}).get('providers', ['agy', 'claude', 'codex', 'grok'])
         provider = next((p for p in configured if slot == p or slot.startswith(p + '-')), None)
     return provider
 

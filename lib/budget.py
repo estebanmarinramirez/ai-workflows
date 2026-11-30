@@ -18,7 +18,8 @@ from assignments import ChangeError
 DEFAULTS = {'enabled':False, 'unknown_interactive':'warn', 'unknown_managed_providers':[], 'external_reserve_fraction':.30, 'effort_pressure_fraction':.50, 'experiment_reserve_fraction':.50,
             'experiment_attempts_24h':2, 'experiment_concurrency':1,
             'managed_concurrency_per_pool':2, 'boost_minutes_24h':20, 'boost_max_minutes':10, 'experiment_timeout_seconds':120}
-PROFILES = {'codex':{'simple':('gpt-6-luna','low'),'standard':('gpt-6.1-sol','medium'),'complex':('gpt-6.1-sol','high')},
+PROFILES = {'agy':{'simple':('gemini-3.8-flash-high','low'),'standard':('claude-sonnet-5-5-high','medium'),'complex':('claude-sonnet-5-5-high','high')},
+            'codex':{'simple':('gpt-6-luna','low'),'standard':('gpt-6.1-sol','medium'),'complex':('gpt-6.1-sol','high')},
             'claude':{'simple':('sonnet','low'),'standard':('sonnet','medium'),'complex':('opus','high')},
             'grok':{'simple':('grok-4.7-build-fast','low'),'standard':('grok-4.7-build-fast','medium'),'complex':('grok-4.6','high')}}
 

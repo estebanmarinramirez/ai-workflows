@@ -175,6 +175,7 @@ layout=${layout:-$(jq -r '.default_layout // "adaptive-grid"' "${XDG_CONFIG_HOME
 case "$layout" in adaptive-grid|four-windows) ;; *) gum style "Unknown layout: $layout"; exit 1 ;; esac
 machine_id=$(hostnamectl --static 2>/dev/null || hostname)
 machine_slug=$(sed -E 's/[^[:alnum:]._-]+/-/g; s/^-+|-+$//g' <<<"$machine_id")
+config_home="${XDG_CONFIG_HOME:-$HOME/.config}/agent-workspaces"
 if [[ -f $workspace_manifest ]]; then
   permission_profile=$(jq -r '.profile // "trusted"' "$workspace_manifest")
   # Reconcile old manifests on every open. This adds newly available paid
@@ -185,7 +186,7 @@ if [[ -f $workspace_manifest ]]; then
     agent_roles+=("$role"); role_providers["$role"]=$provider
   done < <(agent-workspaces provider-slots "$layout")
 else
-  permission_profile=$(jq -r '.default_profile // "trusted"' "$HOME/.config/agent-workspaces/config.json" 2>/dev/null || printf trusted)
+  permission_profile=$(jq -r '.default_profile // "trusted"' "$config_home/config.json" 2>/dev/null || printf trusted)
 fi
 # Resolve the explicit preset for both new and existing workspaces.
 agent_roles=(); role_providers=()
@@ -207,7 +208,7 @@ if [[ -f $workspace_manifest ]]; then
     exit 1
   fi
 fi
-[[ $permission_profile =~ ^(safe|trusted|yolo)$ ]] || permission_profile=trusted
+[[ $permission_profile =~ ^(safe|trusted|yolo|pillar-writer|pillar-reader)$ ]] || permission_profile=trusted
 session_name=$(sed -E 's/[^[:alnum:]_-]+/-/g' <<<"aw-$repo_hash-$repo_name-$set_slug" | cut -c1-80)
 legacy_session_name=$(sed -E 's/[^[:alnum:]_-]+/-/g' <<<"agents-$repo_name-$set_slug" | cut -c1-80)
 
@@ -268,22 +269,23 @@ declare -A paths=() titles=()
 for agent in "${agent_roles[@]}"; do
   paths[$agent]="$worktree_root/$agent"
   provider=${role_providers[$agent]}
-  titles[$agent]="$(jq -r '.label' "$HOME/.config/agent-workspaces/providers/$provider.json") · ${agent##*-} · $set_slug"
+  titles[$agent]="$(jq -r '.label' "$config_home/providers/$provider.json") · ${agent##*-} · $set_slug"
 done
 orchestrator_root="$worktree_root/.orchestrator"
 mkdir -p "$orchestrator_root" "$worktree_root/.coordination"
-cp "$HOME/.config/agent-workspaces/instructions/ORCHESTRATOR.md" "$orchestrator_root/AGENTS.md"
+[[ -f $config_home/instructions/ORCHESTRATOR.md ]] && cp "$config_home/instructions/ORCHESTRATOR.md" "$orchestrator_root/AGENTS.md"
+now_iso=$(date --iso-8601=seconds 2>/dev/null || date -Iseconds)
 providers_json=$(printf '%s\n' "${agent_roles[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))')
 agents_json='[]'
 for role in "${agent_roles[@]}"; do agents_json=$(jq --arg role "$role" --arg provider "${role_providers[$role]}" '. + [{role:$role,provider:$provider}]' <<<"$agents_json"); done
 if [[ ! -f $workspace_manifest ]]; then
   jq -n --arg id "$repo_hash:$set_slug" --arg repository "$repository" --arg set "$set_slug" \
-    --arg layout "$layout" --arg profile "$permission_profile" --arg machine_id "$machine_id" --arg at "$(date --iso-8601=seconds)" --argjson providers "$providers_json" --argjson agents "$agents_json" \
+    --arg layout "$layout" --arg profile "$permission_profile" --arg machine_id "$machine_id" --arg at "$now_iso" --argjson providers "$providers_json" --argjson agents "$agents_json" \
     '{schema_version:2,workspace_id:$id,repository:$repository,set:$set,profile:$profile,
       machine_id:$machine_id,layout:$layout,providers:$providers,agents:$agents,created_at:$at,updated_at:$at}' >"$workspace_manifest"
 else
   temporary=$(mktemp "$worktree_root/.workspace.json.XXXXXX")
-  jq --arg layout "$layout" --argjson providers "$providers_json" --argjson agents "$agents_json" --arg at "$(date --iso-8601=seconds)" \
+  jq --arg layout "$layout" --argjson providers "$providers_json" --argjson agents "$agents_json" --arg at "$now_iso" \
     '.providers=$providers | .agents=$agents | .layout=$layout | .updated_at=$at' "$workspace_manifest" >"$temporary"
   mv "$temporary" "$workspace_manifest"
 fi
@@ -309,7 +311,7 @@ ensure_agent_running() {
   tmux set-option -q -t "$pane_session" @aw_provider "$provider"
   case "$role" in
     *)
-      [[ -f $HOME/.config/agent-workspaces/providers/$provider.json ]] || return 0
+      [[ -f $config_home/providers/$provider.json ]] || return 0
       provider_session_id=$(tmux show-option -qv -t "$pane_session" @aw_provider_session_id)
       relaunch=$(agent-workspaces resume-command "$(agent-workspaces provider-command "$provider" resume "$permission_profile" "$provider_session_id" '' "$role" "$repo_hash:$set_slug")" "$(agent-workspaces provider-command "$provider" fresh "$permission_profile" '' '' "$role" "$repo_hash:$set_slug")")
       ;;

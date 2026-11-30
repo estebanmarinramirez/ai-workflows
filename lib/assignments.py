@@ -232,7 +232,7 @@ class Assignments:
         profile = run(['tmux', 'show-option', '-qv', '-t', session, '@aw_profile'])
         if not profile:
             profile = read(self.root / 'workspace.json').get('profile', 'trusted')
-        if profile not in {'safe', 'trusted', 'yolo'}:
+        if profile not in {'safe', 'trusted', 'yolo', 'pillar-writer', 'pillar-reader'}:
             raise ChangeError('Outgoing permission profile is invalid; handover cannot widen permissions')
         target = record['target']
         policy = read(self.config_root / 'config.json')
@@ -282,7 +282,7 @@ class Assignments:
         command = subprocess.check_output([self.cli, 'provider-command', target['provider'], 'fresh', profile,
                                            '', target['model'], record['slot'], self.workspace], env=env, text=True).strip()
         if record['role'] == 'orchestrator':
-            if target['provider'] in {'codex', 'claude'}:
+            if target['provider'] in {'agy', 'codex', 'claude'}:
                 command += ' --add-dir ' + shlex.quote(str(self.root / '.coordination'))
             if target['provider'] == 'claude':
                 command += ' --remote-control ' + shlex.quote(f'Workspaces · {self.workspace}')
@@ -388,7 +388,7 @@ def main():
     select = sub.add_parser('select')
     select.add_argument('--role', choices=['orchestrator', 'lead', 'worker'], required=True)
     select.add_argument('--slot')
-    select.add_argument('--provider', choices=['codex', 'claude', 'grok'], required=True)
+    select.add_argument('--provider', choices=['agy', 'codex', 'claude', 'grok'], required=True)
     select.add_argument('--model', required=True)
     select.add_argument('--effort', choices=['default', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'], required=True)
     select.add_argument('--when', choices=['now', 'checkpoint', 'next-task'], default='checkpoint')

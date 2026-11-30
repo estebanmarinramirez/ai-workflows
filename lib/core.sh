@@ -363,7 +363,7 @@ aw_provider_command() {
   fi
   case "$provider" in
     codex) effort_flag=config ;;
-    claude) effort_flag=--effort ;;
+    agy|claude) effort_flag=--effort ;;
     grok) effort_flag=--reasoning-effort ;;
   esac
   command_json=$(jq -c --arg model "$model" --arg effort "$effort" --arg flag "$effort_flag" '
@@ -401,18 +401,20 @@ aw_orchestrator_prompt_idle() {
   # Claude renders an empty composer with NBSP; normalize only that space.
   content=${content//$'\u00a0'/ }
   # Providers can keep an empty composer visible during an active turn.
-  if tail -8 <<<"$content" | grep -qi 'esc to interrupt'; then return 1; fi
-  if [[ $provider == grok ]]; then
-    content=$(sed -E 's/^[[:space:]]*│[[:space:]]?/ /; s/[[:space:]]*│[[:space:]]*$//' <<<"$content")
+  if tail -8 <<<"$content" | grep -qiE 'esc to (interrupt|cancel)'; then return 1; fi
+  if [[ $provider == grok || $provider == agy ]]; then
+    content=$(sed -E 's/^[[:space:]]*[│╭╰][[:space:]]?/ /; s/[[:space:]]*[│╮╯][[:space:]]*$//' <<<"$content")
   fi
   # An earlier empty composer must never override the user's current draft.
   case "$provider" in
     codex) content=$(awk '/^[[:space:]]*›/ {last=$0} END {print last}' <<<"$content") ;;
     claude|grok) content=$(awk '/^[[:space:]]*❯/ {last=$0} END {print last}' <<<"$content") ;;
+    agy) content=$(awk '/^[[:space:]]*(❯|›|>)/ {last=$0} END {print last}' <<<"$content") ;;
   esac
   case "$provider" in
     codex) grep -Eq '^[[:space:]]*›([[:space:]]+Ask Codex to do anything)?[[:space:]]*$' <<<"$content" ;;
     claude|grok) grep -Eq '^[[:space:]]*❯[[:space:]]*$' <<<"$content" ;;
+    agy) grep -Eq '^[[:space:]]*(❯|›|>)([[:space:]]+(Type a message[^[:cntrl:]]*|Ask Antigravity[^[:cntrl:]]*))?[[:space:]]*$' <<<"$content" ;;
     *) return 1 ;;
   esac
 }
