@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 set -o pipefail
 
@@ -17,7 +17,7 @@ fzf_style=(
   --color="bg:${BACKGROUND:-#101315},bg+:${GUM_FILTER_SELECTED_BACKGROUND:-#343d41},fg:${FOREGROUND:-#cacccc},fg+:${GUM_FILTER_SELECTED_FOREGROUND:-#a5aeb4},hl:${GUM_FILTER_MATCH_FOREGROUND:-#798186},hl+:${GUM_FILTER_MATCH_FOREGROUND:-#798186},prompt:${GUM_FILTER_PROMPT_FOREGROUND:-#798186},pointer:${GUM_FILTER_INDICATOR_FOREGROUND:-#798186},header:${GUM_FILTER_PLACEHOLDER_FOREGROUND:-#4b4e55},border:${BORDER_FOREGROUND:-#798186},spinner:${GUM_SPIN_SPINNER_FOREGROUND:-#798186}"
 )
 
-for dependency in git gum fzf jq hyprctl tmux flock pstree xdg-terminal-exec agent-workspaces omarchy-agent-pane omarchy-agent-pane-active omarchy-agent-grid-preview; do
+for dependency in git gum fzf jq hyprctl tmux pstree xdg-terminal-exec python3 agent-workspaces omarchy-agent-pane omarchy-agent-pane-active omarchy-agent-grid-preview; do
   if ! command -v "$dependency" >/dev/null 2>&1; then
     gum style --foreground=196 "Required command is missing: $dependency"
     exit 1
@@ -221,9 +221,14 @@ fi
 agent-workspaces prepare-repository "$repository" || exit 1
 
 mkdir -p "$worktree_root"
-exec {launch_lock_fd}>"$worktree_root/.launch.lock"
-if ! flock -n "$launch_lock_fd"; then
-  gum style --foreground=214 "This workspace is already opening. Its windows will appear shortly."
+grid_lock_file="$worktree_root/.launch.lock"
+if [[ ${AW_GRID_LAUNCH_LOCKED:-} != "$grid_lock_file" ]]; then
+  grid_lock_helper="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/lib/aw_lock.py"
+  [[ -f $grid_lock_helper ]] || grid_lock_helper="${AW_LIB:+$(dirname "$AW_LIB")/aw_lock.py}"
+  if ! AW_GRID_LAUNCH_LOCKED="$grid_lock_file" python3 "$grid_lock_helper" --nonblock "$grid_lock_file" -- "${BASH:-bash}" "$0" "$@"; then
+    gum style --foreground=214 "This workspace is already opening. Its windows will appear shortly."
+    exit 0
+  fi
   exit 0
 fi
 

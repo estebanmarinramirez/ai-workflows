@@ -1,4 +1,10 @@
 PREFIX ?= $(HOME)/.local
+UNAME_S := $(shell uname -s)
+ifeq ($(UNAME_S),Darwin)
+BREW_PREFIX := $(shell brew --prefix 2>/dev/null || printf '/opt/homebrew')
+export PATH := $(BREW_PREFIX)/opt/coreutils/libexec/gnubin:$(BREW_PREFIX)/opt/findutils/libexec/gnubin:$(BREW_PREFIX)/bin:$(PATH)
+export TMPDIR := /private/tmp
+endif
 
 .PHONY: install install-macos test check portability-check gesture-transport-check
 gesture-transport-check:
@@ -11,6 +17,7 @@ install-macos:
 
 test:
 	python3 tests/zed
+	python3 tests/test_hydrogen_verifier.py
 	python3 tests/measurement
 	python3 tests/dream-statistics
 	python3 tests/dispatcher-readiness
@@ -42,12 +49,16 @@ test:
 	./tests/catalog
 	./tests/manager-tree
 	./tests/panel-theme
+	./tests/macos-lock
 
 check: test
-	bash -n bin/agent-workspaces lib/core.sh packaging/install packaging/migrate packaging/rollback tests/run tests/catalog tests/manager-tree
+	bash -n bin/agent-workspaces lib/core.sh packaging/install packaging/migrate packaging/rollback tests/run tests/catalog tests/manager-tree tests/panel-theme tests/macos-lock
+ifeq ($(UNAME_S),Darwin)
+	plutil -lint -s compat/macos/dev.agent-workspaces.usage.plist
+endif
 
 portability-check:
 	command -v rg >/dev/null
 	bash -n bin/agent-workspaces lib/core.sh packaging/install-macos compat/portable/*
 	jq -e . config/config.json config/providers/*.json >/dev/null
-	! rg -n '/home/[^/]+|colombus|trading-system' README.md LICENSE config bin lib packaging/install-macos compat/portable
+	! rg -n --glob '!config/repos/**' '/home/[^/]+|colombus|trading-system' README.md LICENSE config bin lib packaging/install-macos compat/portable

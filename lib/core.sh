@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 set -o pipefail
 
@@ -8,10 +8,16 @@ AW_DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}/agent-workspaces
 AW_CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}/agent-workspaces
 AW_CONFIG_FILE=$AW_CONFIG_HOME/config.json
 AW_PROVIDER_HOME=$AW_CONFIG_HOME/providers
-AW_SESSION_HELPER=$(dirname "${BASH_SOURCE[0]}")/sessions.py
+AW_CORE_LIB=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")
+AW_SESSION_HELPER=$(dirname "$AW_CORE_LIB")/sessions.py
+AW_LOCK_HELPER=$(dirname "$AW_CORE_LIB")/aw_lock.py
+
+aw_lock_run() {
+  python3 "$AW_LOCK_HELPER" "$@"
+}
 
 aw_die() { printf 'agent-workspaces: %s\n' "$*" >&2; exit 1; }
-aw_now() { date --iso-8601=seconds; }
+aw_now() { date --iso-8601=seconds 2>/dev/null || date -Iseconds; }
 aw_require() { command -v "$1" >/dev/null 2>&1 || aw_die "missing dependency: $1"; }
 aw_platform() { [[ $(uname -s) == Darwin ]] && printf 'macos\n' || printf 'linux\n'; }
 aw_notify() {
@@ -83,25 +89,19 @@ aw_audit() {
   local workspace_root=$1 event=$2 details=${3:-'{}'} actor=${4:-system}
   local audit_file="$workspace_root/.coordination/audit.jsonl" lock_file="$workspace_root/.coordination/.audit.lock"
   mkdir -p "$(dirname "$audit_file")"
-  exec {audit_lock}>"$lock_file"
-  flock "$audit_lock"
-  jq -cn --arg at "$(aw_now)" --arg event "$event" --arg actor "$actor" --argjson details "$details" \
-    '{schema_version:1,at:$at,event:$event,actor:$actor,details:$details}' >>"$audit_file"
-  flock -u "$audit_lock"
-  exec {audit_lock}>&-
+  local entry
+  entry=$(jq -cn --arg at "$(aw_now)" --arg event "$event" --arg actor "$actor" --argjson details "$details" \
+    '{schema_version:1,at:$at,event:$event,actor:$actor,details:$details}') || return 1
+  aw_lock_run "$lock_file" -- /bin/sh -c 'printf "%s\n" "$1" >>"$2"' _ "$entry" "$audit_file"
   # Observe after releasing the source lock; failures must not block task work.
   python3 "$(dirname "$AW_SESSION_HELPER")/telemetry.py" collect --fast --workspace "$workspace_root" >/dev/null || \
     printf 'agent-workspaces: telemetry collection incomplete; inspect telemetry status\n' >&2
 }
 
-aw_task_refresh() {
+_aw_task_refresh_locked() {
   local task_dir=$1 state_file="$1/state.json" state status_file role role_state any_blocked=false all_completed=true any_deferred=false
-  [[ -f $state_file ]] || aw_die "missing task state: $state_file"
-  exec {task_lock}>"$task_dir/.state.lock"
-  flock "$task_lock"
   state=$(jq '.' "$state_file") || aw_die "invalid task state: $state_file"
   if aw_handover_frozen "$task_dir"; then
-    flock -u "$task_lock"; exec {task_lock}>&-
     jq -r '.status' <<<"$state"
     return 0
   fi
@@ -156,9 +156,22 @@ aw_task_refresh() {
   local temporary
   temporary=$(mktemp "$task_dir/.state.json.XXXXXX")
   printf '%s\n' "$state" >"$temporary" && mv "$temporary" "$state_file"
-  flock -u "$task_lock"
-  exec {task_lock}>&-
   printf '%s\n' "$next"
+}
+
+aw_task_refresh() {
+  local task_dir=$1 state_file="$1/state.json"
+  [[ -f $state_file ]] || aw_die "missing task state: $state_file"
+  if [[ ${AW_TASK_LOCK_HELD:-} != "$task_dir/.state.lock" ]]; then
+    AW_TASK_LOCK_HELD="$task_dir/.state.lock" \
+      AW_CONFIG_HOME="$AW_CONFIG_HOME" \
+      AW_DATA_HOME="$AW_DATA_HOME" \
+      AW_CACHE_HOME="$AW_CACHE_HOME" \
+      aw_lock_run "$task_dir/.state.lock" -- \
+      "${BASH:-bash}" -c 'source "$1"; _aw_task_refresh_locked "$2"' _ "$AW_CORE_LIB" "$task_dir"
+    return $?
+  fi
+  _aw_task_refresh_locked "$task_dir"
 }
 
 # Role slots stay stable across provider changes, retaining their worktrees.

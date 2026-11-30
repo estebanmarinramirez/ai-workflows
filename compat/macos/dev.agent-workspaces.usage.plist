@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.agent-workspaces.usage</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@BIN_ROOT@/agent-workspaces</string>
+    <string>telemetry</string>
+    <string>collect</string>
+    <string>--fast</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartInterval</key>
+  <integer>120</integer>
+  <key>StandardOutPath</key>
+  <string>@LOG_ROOT@/usage.log</string>
+  <key>StandardErrorPath</key>
+  <string>@LOG_ROOT@/usage.error.log</string>
+</dict>
+</plist>

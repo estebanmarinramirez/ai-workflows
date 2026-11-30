@@ -15,10 +15,20 @@ mkdir -p "$app_root" "$config_root/providers" "$config_root/instructions" "$conf
 [[ ! -d $app_root/bin ]] || cp -a "$app_root" "$backup_root/app"
 cp -a "$root/bin" "$root/lib" "$root/schemas" "$root/packaging" "$app_root/"
 cp -a "$root/examples" "$root/docs" "$app_root/"
+mkdir -p "$app_root/compat"
+cp -a "$root/compat/macos" "$root/compat/portable" "$app_root/compat/"
 cp "$root/config/providers"/*.json "$config_root/providers/"
 cp "$root/config/instructions"/*.md "$config_root/instructions/"
 cp "$root/config/templates"/* "$config_root/templates/"
 cp "$root/config/protocol.md" "$config_root/protocol.md"
+if [[ -d $root/config/repos ]]; then
+  mkdir -p "$config_root/repos"
+  shopt -s nullglob
+  for repo_cfg in "$root/config/repos"/*.json; do
+    cp "$repo_cfg" "$config_root/repos/"
+  done
+  shopt -u nullglob
+fi
 [[ -f $config_root/config.json ]] || cp "$root/config/config.json" "$config_root/config.json"
 
 brew_prefix=$(brew --prefix)
@@ -35,4 +45,18 @@ for source_file in "$root/compat/portable"/*; do
 done
 "$bin_root/agent-workspaces" migrate
 "$bin_root/agent-workspaces" doctor
+
+log_root="${XDG_DATA_HOME:-$HOME/.local/share}/agent-workspaces/logs"
+launch_agents_dir="$HOME/Library/LaunchAgents"
+usage_label="dev.agent-workspaces.usage"
+usage_plist="$launch_agents_dir/$usage_label.plist"
+mkdir -p "$log_root" "$launch_agents_dir"
+sed -e "s|@BIN_ROOT@|$bin_root|g" -e "s|@LOG_ROOT@|$log_root|g" \
+  "$root/compat/macos/$usage_label.plist" >"$usage_plist"
+plutil -lint -s "$usage_plist"
+if [[ ${AW_SKIP_LAUNCHD:-0} != 1 ]]; then
+  launchctl bootout "gui/$UID/$usage_label" >/dev/null 2>&1 || true
+  launchctl bootstrap "gui/$UID" "$usage_plist"
+fi
+
 printf 'Workspaces %s installed. Add %s to PATH, then run: workspaces\n' "$version" "$bin_root"

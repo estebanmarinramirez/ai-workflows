@@ -10,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 with tempfile.TemporaryDirectory() as directory:
-    base = Path(directory)
+    base = Path(directory).resolve()
     home = base / 'home'
     binaries = base / 'bin'
     binaries.mkdir()
@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as directory:
         path = binaries / name
         path.write_text(source)
         path.chmod(0o755)
-    for name in ('gum', 'fzf', 'omarchy-restart-gum', 'omarchy-agent-pane', 'omarchy-agent-pane-active', 'omarchy-agent-grid-preview', 'claude', 'codex', 'grok'):
+    for name in ('gum', 'fzf', 'pstree', 'omarchy-restart-gum', 'omarchy-agent-pane', 'omarchy-agent-pane-active', 'omarchy-agent-grid-preview', 'claude', 'codex', 'grok'):
         stub(name, '#!/bin/sh\nexit 0\n')
     stub('omarchy-restart-gum', '#!/bin/sh\ntrue\n')
     stub('xdg-terminal-exec', '#!/bin/sh\nprintf "ghostty\\n"\n')

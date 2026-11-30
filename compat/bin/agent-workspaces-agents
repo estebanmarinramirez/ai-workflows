@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # Workspace-scoped agent selection; mutations go through the handover state machine.
 set -euo pipefail
 workspace=${1:-${AW_WORKSPACE_ID:-}}

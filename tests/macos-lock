@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+fixture=$(mktemp -d)
+trap 'rm -rf "$fixture"' EXIT
+
+# Build a clean PATH containing required tools while guaranteeing GNU flock is absent.
+clean_bin="$fixture/clean-bin"
+mkdir -p "$clean_bin"
+for cmd in bash sh python3 jq git date sed awk tr cut wc sort paste head tail grep rg dirname basename realpath mktemp mv cp rm mkdir chmod cat printf find shasum sha256sum plutil; do
+  resolved=$(command -v "$cmd" 2>/dev/null || true)
+  if [[ -n $resolved ]]; then
+    ln -sf "$resolved" "$clean_bin/$cmd"
+  fi
+done
+
+export PATH="$clean_bin"
+if command -v flock >/dev/null 2>&1; then
+  printf 'not ok - flock unexpectedly present in sanitized PATH\n' >&2
+  exit 1
+fi
+
+# 1. Direct aw_lock.py blocking and --nonblock verification
+lock_file="$fixture/locks/direct.lock"
+python3 "$root/lib/aw_lock.py" "$lock_file" -- sh -c 'exit 0'
+if python3 "$root/lib/aw_lock.py" "$lock_file" -- sh -c 'exit 7'; then
+  printf 'not ok - aw_lock.py failed to propagate child exit status\n' >&2
+  exit 1
+fi
+
+# Hold lock in background and verify --nonblock fails immediately with exit 1
+ready_flag="$fixture/locks/held.ready"
+python3 "$root/lib/aw_lock.py" "$lock_file" -- python3 -c '
+import pathlib, sys, time
+pathlib.Path(sys.argv[1]).write_text("ready\n", encoding="utf-8")
+time.sleep(1.5)
+' "$ready_flag" &
+holder_pid=$!
+
+for _ in {1..30}; do
+  [[ -f $ready_flag ]] && break
+  python3 -c 'import time; time.sleep(0.05)'
+done
+[[ -f $ready_flag ]] || { printf 'not ok - background lock holder did not start\n' >&2; exit 1; }
+
+if python3 "$root/lib/aw_lock.py" --nonblock "$lock_file" -- sh -c 'exit 0'; then
+  printf 'not ok - aw_lock.py --nonblock succeeded while lock was held\n' >&2
+  kill "$holder_pid" 2>/dev/null || true
+  exit 1
+fi
+wait "$holder_pid"
+python3 "$root/lib/aw_lock.py" --nonblock "$lock_file" -- sh -c 'exit 0'
+
+# 2. Verify aw_audit and aw_task_refresh succeed without flock in PATH
+mkdir -p "$fixture/config/agent-workspaces/providers" "$fixture/data/agent-workspaces/repo-hash/set/.coordination/t1"
+cp "$root/config/providers"/*.json "$fixture/config/agent-workspaces/providers/"
+cp "$root/config/config.json" "$fixture/config/agent-workspaces/config.json"
+export HOME="$fixture/home"
+export XDG_CONFIG_HOME="$fixture/config"
+export XDG_DATA_HOME="$fixture/data"
+export XDG_STATE_HOME="$fixture/state"
+mkdir -p "$HOME"
+
+source "$root/lib/core.sh"
+
+workspace_root="$fixture/data/agent-workspaces/repo-hash/set"
+jq -n '{schema_version:2,workspace_id:"locktest:set",repository:"/tmp",set:"set",profile:"trusted",providers:["claude","codex","grok"]}' \
+  >"$workspace_root/workspace.json"
+
+aw_audit "$workspace_root" lock.verified '{"mode":"portable-fcntl"}' test-actor
+audit_count=$(jq -s '[.[] | select(.event=="lock.verified" and .actor=="test-actor" and .details.mode=="portable-fcntl")] | length' "$workspace_root/.coordination/audit.jsonl")
+[[ $audit_count == 1 ]] || { printf 'not ok - aw_audit failed without flock\n' >&2; exit 1; }
+
+task="$workspace_root/.coordination/t1"
+jq -n '{schema_version:1,task_id:"t1",role:"grok",state:"blocked",summary:"blocked",updated_at:"now",evidence:[],commits:[],changed_files:[],blockers:["test blocker"]}' >"$task/grok.status.json"
+jq -n '{schema_version:1,task_id:"t1",role:"codex",state:"completed",summary:"done",updated_at:"now",evidence:[],commits:[],changed_files:[],blockers:[]}' >"$task/codex.status.json"
+jq -n --arg g "$task/grok.status.json" --arg c "$task/codex.status.json" \
+  '{schema_version:2,id:"t1",workspace_id:"locktest:set",repository:"/tmp",stage:"execute",status:"active",lead:"grok",roles:{grok:{status_json:$g},codex:{status_json:$c}},gates:{},transitions:[]}' \
+  >"$task/state.json"
+
+next_state=$(aw_task_refresh "$task")
+[[ $next_state == blocked ]] || { printf 'not ok - expected blocked, got %s\n' "$next_state" >&2; exit 1; }
+[[ $(jq -r '.status' "$task/state.json") == blocked ]] || { printf 'not ok - persisted state.json not updated\n' >&2; exit 1; }
+
+jq '.state="completed"' "$task/grok.status.json" >"$task/grok.tmp" && mv "$task/grok.tmp" "$task/grok.status.json"
+jq '.state="deferred"' "$task/codex.status.json" >"$task/codex.tmp" && mv "$task/codex.tmp" "$task/codex.status.json"
+jq '.status="active"' "$task/state.json" >"$task/state.tmp" && mv "$task/state.tmp" "$task/state.json"
+review_state=$(aw_task_refresh "$task")
+[[ $review_state == awaiting_review ]] || { printf 'not ok - expected awaiting_review, got %s\n' "$review_state" >&2; exit 1; }
+
+# 3. Verify event-review lock path without flock in PATH
+mkdir -p "$workspace_root/.orchestrator"
+printf '# Snapshot\n' >"$workspace_root/.orchestrator/snapshot.md"
+cat >"$clean_bin/codex" <<'EOF'
+#!/usr/bin/env python3
+import pathlib, sys
+idx = sys.argv.index("--output-last-message")
+pathlib.Path(sys.argv[idx + 1]).write_text("Portable lock event review ok.\n", encoding="utf-8")
+EOF
+chmod +x "$clean_bin/codex"
+AW_LIB="$root/lib/core.sh" "$root/bin/agent-workspaces" event-review "locktest:set"
+grep -q 'Portable lock event review ok.' "$workspace_root/.orchestrator/briefing.md"
+
+# 4. Verify launchd usage plist template renders cleanly
+rendered_plist="$fixture/dev.agent-workspaces.usage.plist"
+sed -e "s|@BIN_ROOT@|$HOME/.local/bin|g" -e "s|@LOG_ROOT@|$XDG_DATA_HOME/agent-workspaces/logs|g" \
+  "$root/compat/macos/dev.agent-workspaces.usage.plist" >"$rendered_plist"
+if command -v plutil >/dev/null 2>&1; then
+  plutil -lint -s "$rendered_plist"
+fi
+grep -q 'dev.agent-workspaces.usage' "$rendered_plist"
+grep -q '<integer>120</integer>' "$rendered_plist"
+
+printf 'ok - portable fcntl locking and macOS usage plist verified without GNU flock\n'

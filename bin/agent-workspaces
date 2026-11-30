@@ -516,8 +516,11 @@ PLIST
     effort=$(jq -r '.model_policy.event_reviewer.effort // "low"' "$AW_CONFIG_FILE")
     [[ $provider == codex ]] || aw_die "event reviewer provider is not supported yet: $provider"
     [[ -n $model ]] || aw_die 'event reviewer model is not configured'
-    exec {review_lock}>"$orchestrator_root/.event-review.lock"
-    flock -n "$review_lock" || exit 0
+    review_lock_file="$orchestrator_root/.event-review.lock"
+    if [[ ${AW_EVENT_REVIEW_LOCKED:-} != "$review_lock_file" ]]; then
+      AW_EVENT_REVIEW_LOCKED="$review_lock_file" aw_lock_run --nonblock "$review_lock_file" -- "$0" event-review "$workspace_id" || exit 0
+      exit 0
+    fi
     temporary=$(mktemp "$orchestrator_root/.briefing.md.XXXXXX")
     trap 'rm -f "$temporary"' EXIT
     {
@@ -604,8 +607,15 @@ PLIST
       selected_reviewers=("$@")
     fi
     [[ -f $state ]] || aw_die 'missing state.json'
-    exec {review_lock}>"${task%/.coordination/*}/.coordination/.review-dispatch.lock"
-    flock "$review_lock"
+    review_lock_file="${task%/.coordination/*}/.coordination/.review-dispatch.lock"
+    if [[ ${AW_REVIEW_DISPATCH_LOCKED:-} != "$review_lock_file" ]]; then
+      if ((${#selected_reviewers[@]})); then
+        AW_REVIEW_DISPATCH_LOCKED="$review_lock_file" aw_lock_run "$review_lock_file" -- "$0" activate-reviewers "$task" --roles "${selected_reviewers[@]}"
+      else
+        AW_REVIEW_DISPATCH_LOCKED="$review_lock_file" aw_lock_run "$review_lock_file" -- "$0" activate-reviewers "$task"
+      fi
+      exit $?
+    fi
     aw_require_no_handover "$task"
     "$0" refresh "$task" >/dev/null
     [[ $(jq -r '.status' "$state") =~ ^(awaiting_review|active)$ ]] || aw_die 'task is not awaiting reviewer activation'
