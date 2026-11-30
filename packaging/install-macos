@@ -1,10 +1,43 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+skip_brew=0
+while (($#)); do
+  case "$1" in
+    --skip-brew)
+      skip_brew=1
+      shift
+      ;;
+    -h|--help)
+      printf 'Usage: install-macos [--skip-brew]\n'
+      exit 0
+      ;;
+    *)
+      printf 'Unknown option: %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+done
+
 [[ $(uname -s) == Darwin ]] || { printf 'This installer is for macOS.\n' >&2; exit 1; }
 command -v brew >/dev/null 2>&1 || { printf 'Install Homebrew first: https://brew.sh\n' >&2; exit 1; }
 
-brew install bash coreutils findutils git jq tmux fzf gum gh mise python@3.13
+brew_prefix=$(brew --prefix)
+if ((skip_brew == 0)); then
+  need_brew=0
+  [[ -x $brew_prefix/bin/bash ]] || need_brew=1
+  [[ -d $brew_prefix/opt/coreutils/libexec/gnubin ]] || need_brew=1
+  [[ -d $brew_prefix/opt/findutils/libexec/gnubin ]] || need_brew=1
+  for required_cmd in git jq tmux fzf gum gh mise python3; do
+    PATH="$brew_prefix/bin:$PATH" command -v "$required_cmd" >/dev/null 2>&1 || { need_brew=1; break; }
+  done
+  if ((need_brew == 1)); then
+    brew install bash coreutils findutils git jq tmux fzf gum gh mise python@3.13
+  else
+    printf '[install-macos] Homebrew dependencies already present; skipping brew install.\n'
+  fi
+fi
+
 root=$(cd "$(dirname "$0")/.." && pwd)
 version=$(<"$root/VERSION")
 app_root="$HOME/.local/share/workspaces/$version"
@@ -15,8 +48,11 @@ mkdir -p "$app_root" "$config_root/providers" "$config_root/instructions" "$conf
 [[ ! -d $app_root/bin ]] || cp -a "$app_root" "$backup_root/app"
 cp -a "$root/bin" "$root/lib" "$root/schemas" "$root/packaging" "$app_root/"
 cp -a "$root/examples" "$root/docs" "$app_root/"
-mkdir -p "$app_root/compat"
+mkdir -p "$app_root/compat/bin"
 cp -a "$root/compat/macos" "$root/compat/portable" "$app_root/compat/"
+for portable_bin in agent-workspaces-agents agent-workspaces-prompt; do
+  [[ ! -f $root/compat/bin/$portable_bin ]] || cp -a "$root/compat/bin/$portable_bin" "$app_root/compat/bin/"
+done
 cp "$root/config/providers"/*.json "$config_root/providers/"
 cp "$root/config/instructions"/*.md "$config_root/instructions/"
 cp "$root/config/templates"/* "$config_root/templates/"
@@ -31,18 +67,32 @@ if [[ -d $root/config/repos ]]; then
 fi
 [[ -f $config_root/config.json ]] || cp "$root/config/config.json" "$config_root/config.json"
 
-brew_prefix=$(brew --prefix)
-wrapper_path="$brew_prefix/opt/coreutils/libexec/gnubin:$brew_prefix/opt/findutils/libexec/gnubin:$brew_prefix/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin"
-for name in agent-workspaces; do
+wrapper_path="$HOME/.local/bin:$HOME/.local/share/mise/shims:$HOME/.cargo/bin:$brew_prefix/opt/coreutils/libexec/gnubin:$brew_prefix/opt/findutils/libexec/gnubin:$brew_prefix/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+for name in agent-workspaces agent-workspaces-zed; do
+  [[ -f $app_root/bin/$name ]] || continue
   target="$bin_root/$name"
   printf '#!%s/bin/bash\nexport PATH=%q:"$PATH"\nexec %q "$@"\n' "$brew_prefix" "$wrapper_path" "$app_root/bin/$name" >"$target"
   chmod +x "$target"
 done
 for source_file in "$root/compat/portable"/*; do
+  [[ -f $source_file ]] || continue
+  chmod +x "$app_root/compat/portable/$(basename "$source_file")" 2>/dev/null || true
   target="$bin_root/$(basename "$source_file")"
   { printf '#!%s/bin/bash\nexport PATH=%q:"$PATH"\n' "$brew_prefix" "$wrapper_path"; tail -n +2 "$source_file"; } >"$target"
   chmod +x "$target"
 done
+for portable_bin in agent-workspaces-agents agent-workspaces-prompt; do
+  source_file="$root/compat/bin/$portable_bin"
+  [[ -f $source_file ]] || continue
+  target="$bin_root/$portable_bin"
+  if head -n 1 "$source_file" | grep -q python; then
+    printf '#!%s/bin/bash\nexport PATH=%q:"$PATH"\nexec python3 %q "$@"\n' "$brew_prefix" "$wrapper_path" "$app_root/compat/bin/$portable_bin" >"$target"
+  else
+    { printf '#!%s/bin/bash\nexport PATH=%q:"$PATH"\n' "$brew_prefix" "$wrapper_path"; tail -n +2 "$source_file"; } >"$target"
+  fi
+  chmod +x "$target"
+done
+
 if [[ -f $root/crates/aw-tui/Cargo.toml ]] && command -v cargo >/dev/null 2>&1; then
   aw_tui_target="${CARGO_TARGET_DIR:-$root/crates/aw-tui/target}"
   cargo build --release --locked --manifest-path "$root/crates/aw-tui/Cargo.toml" --target-dir "$aw_tui_target"

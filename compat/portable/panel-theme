@@ -87,10 +87,16 @@ apply_session() {
   [[ $border == "$background" ]] && border=$selection
   tmux has-session -t "=$session" 2>/dev/null || { printf 'No tmux session: %s\n' "$session" >&2; return 1; }
   tmux set-option -q -t "$session" @aw_panel_theme "$name"
+  tmux set-option -q -t "$session" status on
+  tmux set-option -q -t "$session" status-position bottom
+  tmux set-option -q -t "$session" status-left-length 48
+  tmux set-option -q -t "$session" status-right-length 84
   tmux set-option -q -t "$session" status-style "bg=$background,fg=$foreground"
   tmux set-option -q -t "$session" status-left-style "bg=$accent,fg=$background"
   tmux set-option -q -t "$session" status-right-style "bg=$background,fg=$foreground"
   tmux set-option -q -t "$session" message-style "bg=$selection,fg=$foreground"
+  tmux set-option -q -w -t "$session" pane-border-status top
+  tmux set-option -q -w -t "$session" pane-border-lines single 2>/dev/null || true
   tmux set-option -q -w -t "$session" pane-border-style "fg=$border"
   tmux set-option -q -w -t "$session" pane-active-border-style "fg=$accent"
   tmux set-option -q -w -t "$session" window-style "bg=$background,fg=$foreground"
@@ -109,16 +115,49 @@ apply_saved() {
 }
 
 install_binding() {
-  local theme_bin existing true_cmd
-  theme_bin=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+  local script_dir theme_bin sessions_bin agents_bin existing true_cmd
+  script_dir=$(cd "$(dirname "$0")" && pwd)
+  theme_bin="$script_dir/$(basename "$0")"
   [[ -x $theme_bin ]] || theme_bin=$(command -v panel-theme || true)
-  [[ -n $theme_bin ]] || return 0
-  existing=$(tmux list-keys -T prefix t 2>/dev/null || true)
-  if [[ -n $existing && $existing != *clock-mode* && $existing != *panel-theme* ]]; then
-    return 0
+  if [[ -n $theme_bin ]]; then
+    existing=$(tmux list-keys -T prefix t 2>/dev/null || true)
+    if [[ -z $existing || $existing == *clock-mode* || $existing == *panel-theme* ]]; then
+      true_cmd="display-popup -E -w 68 -h 30 $(printf '%q' "$theme_bin") choose '#{session_name}'"
+      tmux bind-key -T prefix t if-shell -F '#{==:#{@aw_role},panel}' "$true_cmd" clock-mode
+    fi
   fi
-  true_cmd="display-popup -E -w 68 -h 30 $(printf '%q' "$theme_bin") choose"
-  tmux bind-key -T prefix t if-shell -F '#{==:#{@aw_role},panel}' "$true_cmd" clock-mode
+
+  sessions_bin="$script_dir/panel-sessions"
+  local sessions_runner=''
+  if [[ -x $sessions_bin ]]; then
+    sessions_runner=$(printf '%q' "$sessions_bin")
+  elif [[ -f $sessions_bin ]]; then
+    sessions_runner="bash $(printf '%q' "$sessions_bin")"
+  elif sessions_bin=$(command -v panel-sessions 2>/dev/null || true) && [[ -n $sessions_bin ]]; then
+    sessions_runner=$(printf '%q' "$sessions_bin")
+  fi
+  if [[ -n $sessions_runner ]]; then
+    existing=$(tmux list-keys -T prefix s 2>/dev/null || true)
+    if [[ -z $existing || $existing == *choose-tree* || $existing == *panel-sessions* ]]; then
+      true_cmd="display-popup -E -w 108 -h 32 $sessions_runner popup '#{session_name}'"
+      tmux bind-key -T prefix s if-shell -F '#{==:#{@aw_role},panel}' "$true_cmd" 'choose-tree -Zs'
+    fi
+  fi
+
+  agents_bin="$script_dir/agent-workspaces-agents"
+  [[ -x $agents_bin ]] || agents_bin=$(command -v agent-workspaces-agents || true)
+  if [[ -n $agents_bin ]]; then
+    existing=$(tmux list-keys -T prefix a 2>/dev/null || true)
+    if [[ -z $existing || $existing == *send-prefix* || $existing == *agent-workspaces-agents* ]]; then
+      true_cmd="display-popup -E -w 88 -h 30 $(printf '%q' "$agents_bin") '#{@aw_workspace_id}'"
+      tmux bind-key -T prefix a if-shell -F '#{==:#{@aw_role},panel}' "$true_cmd" send-prefix
+    fi
+  fi
+
+  existing=$(tmux list-keys -T prefix z 2>/dev/null || true)
+  if [[ -z $existing || $existing == *resize-pane* ]]; then
+    tmux bind-key -T prefix z resize-pane -Z
+  fi
 }
 
 choose() {
@@ -131,7 +170,7 @@ choose() {
   fi
   picked=$(basic_themes | awk -F '\t' '{ print $1 }' | fzf \
     --layout=reverse --no-border --info=inline-right --highlight-line \
-    --pointer='›' --prompt='Theme  ' --separator='─' --scrollbar='│' \
+    --pointer='>' --prompt='Theme  ' --separator='─' --scrollbar='│' \
     --header='Omarchy basic themes' "${current[@]}") || return 0
   lookup "$picked" >/dev/null || return 1
   save_name "$picked"

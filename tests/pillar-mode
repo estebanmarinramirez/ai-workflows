@@ -2,13 +2,20 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-fixture=$(mktemp -d)
-trap 'rm -rf "$fixture"' EXIT
+real_tmux=$(command -v tmux)
+fixture=$(mktemp -d /tmp/aw-pillar-XXXXXX)
+socket_path="$fixture/tmux.sock"
+cleanup() {
+  "$real_tmux" -S "$socket_path" kill-server >/dev/null 2>&1 || true
+  rm -rf "$fixture"
+}
+trap cleanup EXIT
 
 export HOME="$fixture/home"
 export XDG_CONFIG_HOME="$fixture/config"
 export XDG_DATA_HOME="$fixture/data"
 export XDG_STATE_HOME="$fixture/state"
+export AW_NO_BG_POLL=1
 mkdir -p "$HOME" "$XDG_CONFIG_HOME/agent-workspaces/providers" "$XDG_CONFIG_HOME/agent-workspaces/repos" \
   "$XDG_CONFIG_HOME/agent-workspaces/instructions" "$XDG_CONFIG_HOME/agent-workspaces/templates"
 
@@ -19,10 +26,36 @@ cp "$root/config/instructions"/*.md "$XDG_CONFIG_HOME/agent-workspaces/instructi
 cp "$root/config/templates"/*.json "$XDG_CONFIG_HOME/agent-workspaces/templates/"
 cp "$root/config/repos/trading-system.json" "$XDG_CONFIG_HOME/agent-workspaces/repos/trading-system.json"
 
+if [[ ! -f $XDG_CONFIG_HOME/agent-workspaces/providers/agy.json ]]; then
+  cat >"$XDG_CONFIG_HOME/agent-workspaces/providers/agy.json" <<'JSON'
+{
+  "schema_version": 1,
+  "id": "agy",
+  "label": "Antigravity (agy)",
+  "executable": "agy",
+  "process_pattern": "agy",
+  "fresh": ["agy", "--model", "claude-sonnet-5-5-high"],
+  "resume": ["agy", "--resume", "{session_id}", "--model", "claude-sonnet-5-5-high"],
+  "continue": ["agy", "--continue", "--model", "claude-sonnet-5-5-high"],
+  "profiles": {
+    "safe": ["--mode", "plan", "--sandbox"],
+    "trusted": ["--mode", "accept-edits"],
+    "yolo": ["--dangerously-skip-permissions"],
+    "pillar-writer": ["--mode", "accept-edits"],
+    "pillar-reader": ["--mode", "plan", "--sandbox"]
+  },
+  "models": [
+    {"id": "claude-sonnet-5-5-high", "efforts": ["low", "medium", "high", "xhigh", "max"]},
+    {"id": "gemini-4-hydrogen-high", "efforts": ["low", "medium", "high", "xhigh", "max"]}
+  ]
+}
+JSON
+fi
+
 # Stub provider CLIs, tmux, and launchctl so no live user sessions are touched.
 stub_bin="$fixture/bin"
 mkdir -p "$stub_bin"
-for provider in claude codex grok; do
+for provider in agy claude codex grok; do
   printf '#!/usr/bin/env bash\nexit 0\n' >"$stub_bin/$provider"
   chmod +x "$stub_bin/$provider"
 done
@@ -59,7 +92,8 @@ exit 0
 EOF
 chmod +x "$stub_bin/tmux"
 
-export PATH="$stub_bin:$PATH"
+base_path=$PATH
+export PATH="$stub_bin:$base_path"
 export TMUX_LOG="$fixture/tmux.log"
 : >"$TMUX_LOG"
 
@@ -81,6 +115,7 @@ git -C "$repo" worktree add -q -b pillar/execution "$pillars_dir/execution" HEAD
 
 repo_canonical=$(cd "$repo" && pwd -P)
 spark_canonical=$(cd "$pillars_dir/spark" && pwd -P)
+exec_canonical=$(cd "$pillars_dir/execution" && pwd -P)
 repo_hash=$(printf '%s' "$repo_canonical" | shasum -a 256 | cut -c1-10)
 expected_wid="$repo_hash:pillar-spark"
 
@@ -138,6 +173,13 @@ test "$(jq -r '.agents[2].assignment_role + ":" + .agents[2].profile + ":" + .ag
 grep -q "@aw_profile pillar-writer" "$TMUX_LOG"
 grep -q "@aw_profile pillar-reader" "$TMUX_LOG"
 grep -q -- "-c $spark_canonical" "$TMUX_LOG"
+grep -q "status off" "$TMUX_LOG"
+grep -q "orchestrator -c $spark_canonical" "$TMUX_LOG"
+grep -q "AW_ORCHESTRATOR_DIR=" "$TMUX_LOG"
+if grep -q -- "orchestrator -c $set_root/.orchestrator" "$TMUX_LOG"; then
+  printf 'orchestrator launched inside untrusted .orchestrator directory\n' >&2
+  exit 1
+fi
 
 # 4. Verify aw_provider_command enforces pillar-writer on lead and pillar-reader on reviewer/verifier
 lead_role=$(jq -r '.agents[0].role' "$manifest")
@@ -151,9 +193,9 @@ lead_cmd=$("$stub_bin/agent-workspaces" provider-command "$lead_provider" fresh 
 reviewer_cmd=$("$stub_bin/agent-workspaces" provider-command "$reviewer_provider" fresh trusted '' '' "$reviewer_role" "$expected_wid")
 verifier_cmd=$("$stub_bin/agent-workspaces" provider-command "$verifier_provider" fresh trusted '' '' "$verifier_role" "$expected_wid")
 
-[[ $lead_cmd == *"acceptEdits"* || $lead_cmd == *"workspace-write"* ]]
-[[ $reviewer_cmd == *"read-only"* || $reviewer_cmd == *"disallowed"* ]]
-[[ $verifier_cmd == *"read-only"* || $verifier_cmd == *"disallowed"* ]]
+[[ $lead_cmd == *"acceptEdits"* || $lead_cmd == *"workspace-write"* || $lead_cmd == *"accept-edits"* ]]
+[[ $reviewer_cmd == *"read-only"* || $reviewer_cmd == *"disallowed"* || $reviewer_cmd == *"'plan'"* ]]
+[[ $verifier_cmd == *"read-only"* || $verifier_cmd == *"disallowed"* || $verifier_cmd == *"'plan'"* ]]
 
 # 5. Verify profile fallback when pillar-writer / pillar-reader are absent from a provider manifest
 codex_manifest="$XDG_CONFIG_HOME/agent-workspaces/providers/codex.json"
@@ -174,4 +216,105 @@ test "$(jq -r '.seam' "$staged_task/state.json")" = "spark"
 jq -e '.allowed_paths | index("crates/spark/**") != null' "$staged_task/state.json" >/dev/null
 test "$(jq -r --arg r "$lead_role" '.roles[$r].worktree' "$staged_task/state.json")" = "$spark_canonical"
 
-printf 'ok - pillar-mode manifest, zero extra worktrees, per-repo seams, and pillar-reader profiles verified\n'
+# 7. Verify --mode solo --providers agy --prepare-only and --resume-session <id>
+prep_out=$("$root/compat/portable/workspaces-open" "$repo" --pillar execution --mode solo --providers agy --prepare-only)
+grep -q "Mode: solo" <<<"$prep_out"
+exec_manifest="$XDG_DATA_HOME/agent-workspaces/trading-system-$repo_hash/pillar-execution/workspace.json"
+test "$(jq -r '.panel_mode' "$exec_manifest")" = "solo"
+test "$(jq -r '.lead' "$exec_manifest")" = "agy"
+test "$(jq '.agents | length' "$exec_manifest")" -eq 1
+test "$(jq -r '.agents[0].provider + ":" + .agents[0].profile' "$exec_manifest")" = "agy:pillar-writer"
+
+: >"$TMUX_LOG"
+"$root/compat/portable/workspaces-open" "$repo" --pillar execution --yes --no-attach \
+  --mode solo --providers agy --model gemini-4-hydrogen-high --effort max \
+  --resume-session conv-98765432-abcd >/dev/null
+
+grep -q -- "--resume" "$TMUX_LOG"
+grep -q "conv-98765432-abcd" "$TMUX_LOG"
+grep -q "gemini-4-hydrogen-high" "$TMUX_LOG"
+grep -q -- "--effort" "$TMUX_LOG"
+grep -q "@aw_provider_session_id conv-98765432-abcd" "$TMUX_LOG"
+if grep -q "pillar-execution-orchestrator" "$TMUX_LOG"; then
+  printf 'solo mode unexpectedly spawned an orchestrator session\n' >&2
+  exit 1
+fi
+
+# 8. Live headless tmux verification on isolated socket (-S) for solo, pair, and grid modes
+if "$real_tmux" -S "$socket_path" -f /dev/null new-session -d -s aw-probe "sleep 0.4" >/dev/null 2>&1 && \
+   "$real_tmux" -S "$socket_path" has-session -t "=aw-probe" >/dev/null 2>&1; then
+  "$real_tmux" -S "$socket_path" kill-server >/dev/null 2>&1 || true
+
+  live_bin="$fixture/live-bin"
+  mkdir -p "$live_bin"
+  for provider in agy claude codex grok; do
+    printf '#!/usr/bin/env bash\nexec sleep 30\n' >"$live_bin/$provider"
+    chmod +x "$live_bin/$provider"
+  done
+  cp "$stub_bin/agent-workspaces" "$stub_bin/launchctl" "$live_bin/"
+  cat >"$live_bin/tmux" <<EOF
+#!/usr/bin/env bash
+exec "$real_tmux" -S "$socket_path" -f /dev/null "\$@"
+EOF
+  chmod +x "$live_bin/tmux"
+
+  export PATH="$live_bin:$base_path"
+  export AW_FORCE_PANEL=1
+
+  # 8a. Live headless solo mode
+  "$root/compat/portable/workspaces-open" "$repo" --pillar execution --yes --no-attach --mode solo --providers agy >/dev/null
+  solo_inner="aw-$repo_hash-trading-system-pillar-execution-agy"
+  solo_orch="aw-$repo_hash-trading-system-pillar-execution-orchestrator"
+  solo_panel="aw-$repo_hash-trading-system-pillar-execution-panel"
+
+  "$live_bin/tmux" has-session -t "=$solo_inner"
+  if "$live_bin/tmux" has-session -t "=$solo_orch" 2>/dev/null; then
+    printf 'live solo mode spawned orchestrator session\n' >&2
+    exit 1
+  fi
+  test "$("$live_bin/tmux" show-option -qv -t "$solo_inner" status)" = "off"
+  test "$("$live_bin/tmux" show-option -qv -t "$solo_inner" @aw_assignment_role)" = "LEAD"
+  test "$("$live_bin/tmux" show-option -qv -t "$solo_panel" status)" = "on"
+  test "$("$live_bin/tmux" list-panes -t "$solo_panel:agents" | wc -l | tr -d ' ')" -eq 1
+  "$live_bin/tmux" kill-server >/dev/null 2>&1 || true
+
+  # 8b. Live headless pair mode
+  "$root/compat/portable/workspaces-open" "$repo" --pillar execution --yes --no-attach --mode pair --providers agy,claude >/dev/null
+  pair_lead="aw-$repo_hash-trading-system-pillar-execution-agy"
+  pair_rev="aw-$repo_hash-trading-system-pillar-execution-claude"
+  pair_orch="aw-$repo_hash-trading-system-pillar-execution-orchestrator"
+  pair_panel="aw-$repo_hash-trading-system-pillar-execution-panel"
+
+  "$live_bin/tmux" has-session -t "=$pair_lead"
+  "$live_bin/tmux" has-session -t "=$pair_rev"
+  if "$live_bin/tmux" has-session -t "=$pair_orch" 2>/dev/null; then
+    printf 'live pair mode spawned orchestrator without --with-orchestrator\n' >&2
+    exit 1
+  fi
+  test "$("$live_bin/tmux" show-option -qv -t "$pair_lead" status)" = "off"
+  test "$("$live_bin/tmux" show-option -qv -t "$pair_rev" status)" = "off"
+  test "$("$live_bin/tmux" list-panes -t "$pair_panel:agents" | wc -l | tr -d ' ')" -eq 2
+  "$live_bin/tmux" kill-server >/dev/null 2>&1 || true
+
+  # 8c. Live headless grid mode (3 workers + orchestrator in trusted pillar_path)
+  "$root/compat/portable/workspaces-open" "$repo" --pillar spark --yes --no-attach \
+    --mode grid --providers agy,claude,grok --orchestrator-provider codex >/dev/null
+  grid_lead="aw-$repo_hash-trading-system-pillar-spark-agy"
+  grid_rev="aw-$repo_hash-trading-system-pillar-spark-claude"
+  grid_ver="aw-$repo_hash-trading-system-pillar-spark-grok"
+  grid_orch="aw-$repo_hash-trading-system-pillar-spark-orchestrator"
+  grid_panel="aw-$repo_hash-trading-system-pillar-spark-panel"
+
+  for s in "$grid_lead" "$grid_rev" "$grid_ver" "$grid_orch"; do
+    "$live_bin/tmux" has-session -t "=$s"
+    test "$("$live_bin/tmux" show-option -qv -t "$s" status)" = "off"
+  done
+  test "$("$live_bin/tmux" show-option -qv -t "$grid_orch" @aw_workdir)" = "$spark_canonical"
+  orch_live_cwd=$("$live_bin/tmux" display-message -p -t "$grid_orch" '#{pane_current_path}')
+  test "$orch_live_cwd" = "$spark_canonical"
+  test "$("$live_bin/tmux" list-panes -t "$grid_panel:agents" | wc -l | tr -d ' ')" -eq 4
+  "$live_bin/tmux" kill-server >/dev/null 2>&1 || true
+  printf 'ok - live headless tmux verified for solo (1 pane), pair (2 panes), and grid (4 panes)\n'
+fi
+
+printf 'ok - pillar-mode manifest, solo/pair/grid modes, status off, trusted orchestrator cwd, and resume-session verified\n'

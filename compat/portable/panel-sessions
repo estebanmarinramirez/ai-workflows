@@ -1,0 +1,650 @@
+#!/usr/bin/env bash
+# Inspect, copy, refresh, and resume live or saved Agent Workspace Session IDs.
+
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+for extra_dir in "$HOME/.local/bin" "$HOME/.local/share/mise/shims" "$HOME/.cargo/bin" "/opt/homebrew/bin"; do
+  [[ -d $extra_dir && ":$PATH:" != *":$extra_dir:"* ]] && PATH="$PATH:$extra_dir"
+done
+export PATH
+
+short_path() {
+  local value=${1:-}
+  [[ $value == "$HOME" ]] && { printf '~'; return; }
+  [[ $value == "$HOME/"* ]] && value="~${value#"$HOME"}"
+  value=${value//$'\t'/ }
+  value=${value//$'\n'/ }
+  printf '%s' "$value"
+}
+
+copy_clipboard() {
+  local value=${1:-}
+  [[ -n $value ]] || return 1
+  if command -v pbcopy >/dev/null 2>&1; then
+    printf '%s' "$value" | pbcopy
+  elif command -v wl-copy >/dev/null 2>&1; then
+    printf '%s' "$value" | wl-copy
+  elif command -v xclip >/dev/null 2>&1; then
+    printf '%s' "$value" | xclip -selection clipboard
+  fi
+  if [[ -n ${TMUX:-} ]] || tmux info >/dev/null 2>&1; then
+    tmux set-buffer -- "$value" 2>/dev/null || true
+  fi
+}
+
+fallback_sessions_py() {
+  local mode=$1 provider=${2:-} directory=${3:-} limit=${4:-40}
+  python3 - "$mode" "$provider" "$directory" "$limit" <<'PY'
+import datetime
+import json
+import os
+from pathlib import Path
+import sys
+import urllib.parse
+
+mode = sys.argv[1]
+filter_provider = sys.argv[2].strip()
+filter_dir = sys.argv[3].strip()
+limit = int(sys.argv[4]) if sys.argv[4].strip().isdigit() else 40
+resolved_dir = str(Path(filter_dir).resolve()) if filter_dir and os.path.exists(filter_dir) else filter_dir
+home = Path.home()
+
+def iso_from_mtime(path: Path) -> str:
+    try:
+        ts = path.stat().st_mtime
+        return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except OSError:
+        return ""
+
+def clean_one_line(text: str, max_len: int = 80) -> str:
+    line = " ".join((text or "").replace("\t", " ").splitlines()).strip()
+    if len(line) > max_len:
+        return line[: max_len - 3] + "..."
+    return line
+
+def dir_matches(candidate: str) -> bool:
+    if not resolved_dir:
+        return True
+    if not candidate:
+        return False
+    try:
+        cand_real = str(Path(candidate).resolve()) if os.path.exists(candidate) else candidate
+    except OSError:
+        cand_real = candidate
+    return cand_real == resolved_dir or cand_real.startswith(resolved_dir + "/")
+
+records = []
+
+if filter_provider in ("", "agy"):
+    brain_root = home / ".gemini" / "antigravity-cli" / "brain"
+    if brain_root.is_dir():
+        candidates = []
+        for entry in brain_root.iterdir():
+            tpath = entry / ".system_generated" / "logs" / "transcript.jsonl"
+            if tpath.is_file():
+                try:
+                    candidates.append((tpath.stat().st_mtime, entry.name, tpath))
+                except OSError:
+                    pass
+        candidates.sort(reverse=True)
+        for _, conv_id, tpath in candidates[: max(limit * 3, 60)]:
+            found_dir = ""
+            title = ""
+            updated = iso_from_mtime(tpath)
+            matched_ref = not bool(resolved_dir)
+            try:
+                with tpath.open("r", encoding="utf-8", errors="replace") as fh:
+                    for idx, raw in enumerate(fh):
+                        if idx < 25 and resolved_dir and resolved_dir in raw:
+                            matched_ref = True
+                        if idx < 25 and not found_dir and "Command Working Directory:" in raw:
+                            part = raw.split("Command Working Directory:", 1)[1]
+                            found_dir = part.split("\\n", 1)[0].splitlines()[0].strip()
+                        if not title and "<USER_REQUEST>" in raw:
+                            try:
+                                obj = json.loads(raw)
+                                content = obj.get("content", "")
+                            except Exception:
+                                content = raw
+                            if "<USER_REQUEST>" in content:
+                                body = content.split("<USER_REQUEST>", 1)[1].split("</USER_REQUEST>", 1)[0]
+                                title = clean_one_line(body)
+                        if idx >= 40 and title and (matched_ref or not resolved_dir):
+                            break
+            except OSError:
+                continue
+            if resolved_dir and not (matched_ref or dir_matches(found_dir)):
+                continue
+            records.append({
+                "provider": "agy",
+                "session_id": conv_id,
+                "updated_at": updated,
+                "directory": found_dir or resolved_dir,
+                "title": title or "Antigravity session",
+            })
+
+if filter_provider in ("", "claude"):
+    claude_root = home / ".claude" / "projects"
+    if claude_root.is_dir():
+        files = []
+        for p in claude_root.rglob("*.jsonl"):
+            try:
+                files.append((p.stat().st_mtime, p))
+            except OSError:
+                pass
+        files.sort(reverse=True)
+        seen_claude = set()
+        for _, fpath in files[: max(limit * 3, 60)]:
+            sid = ""
+            cwd = ""
+            title = ""
+            try:
+                with fpath.open("r", encoding="utf-8", errors="replace") as fh:
+                    for idx, raw in enumerate(fh):
+                        if idx >= 40:
+                            break
+                        try:
+                            obj = json.loads(raw)
+                        except Exception:
+                            continue
+                        if not sid and isinstance(obj.get("sessionId"), str):
+                            sid = obj["sessionId"]
+                        if not cwd and isinstance(obj.get("cwd"), str):
+                            cwd = obj["cwd"]
+                        if not title and obj.get("type") == "user":
+                            msg = obj.get("message", {})
+                            c = msg.get("content", "") if isinstance(msg, dict) else ""
+                            if isinstance(c, str) and c.strip():
+                                title = clean_one_line(c)
+                        if sid and cwd and title:
+                            break
+            except OSError:
+                continue
+            if not sid or sid in seen_claude:
+                continue
+            if not dir_matches(cwd):
+                continue
+            seen_claude.add(sid)
+            records.append({
+                "provider": "claude",
+                "session_id": sid,
+                "updated_at": iso_from_mtime(fpath),
+                "directory": cwd,
+                "title": title or "Claude Code session",
+            })
+
+if filter_provider in ("", "codex"):
+    codex_home = Path(os.environ.get("CODEX_HOME", str(home / ".codex"))) / "sessions"
+    if codex_home.is_dir():
+        files = []
+        for p in codex_home.rglob("*.jsonl"):
+            try:
+                files.append((p.stat().st_mtime, p))
+            except OSError:
+                pass
+        files.sort(reverse=True)
+        seen_codex = set()
+        for _, fpath in files[: max(limit * 3, 60)]:
+            sid = ""
+            cwd = ""
+            title = ""
+            try:
+                with fpath.open("r", encoding="utf-8", errors="replace") as fh:
+                    for idx, raw in enumerate(fh):
+                        if idx >= 30:
+                            break
+                        try:
+                            obj = json.loads(raw)
+                        except Exception:
+                            continue
+                        payload = obj.get("payload", {}) if isinstance(obj.get("payload"), dict) else obj
+                        if not sid and isinstance(payload.get("id"), str):
+                            sid = payload["id"]
+                        if not cwd and isinstance(payload.get("cwd"), str):
+                            cwd = payload["cwd"]
+                        if not title and isinstance(payload.get("text"), str):
+                            title = clean_one_line(payload["text"])
+            except OSError:
+                continue
+            if not sid or sid in seen_codex or not dir_matches(cwd):
+                continue
+            seen_codex.add(sid)
+            records.append({
+                "provider": "codex",
+                "session_id": sid,
+                "updated_at": iso_from_mtime(fpath),
+                "directory": cwd,
+                "title": title or "Codex session",
+            })
+
+if filter_provider in ("", "grok"):
+    grok_root = Path(os.environ.get("GROK_HOME", str(home / ".grok"))) / "sessions"
+    if grok_root.is_dir():
+        dirs = []
+        for d in grok_root.iterdir():
+            if not d.is_dir():
+                continue
+            decoded = urllib.parse.unquote(d.name)
+            if resolved_dir and decoded.startswith("/") and not dir_matches(decoded):
+                continue
+            for sub in d.iterdir():
+                if sub.is_dir():
+                    try:
+                        dirs.append((sub.stat().st_mtime, sub.name, decoded if decoded.startswith("/") else ""))
+                    except OSError:
+                        pass
+        dirs.sort(reverse=True)
+        seen_grok = set()
+        for mtime, sid, decoded_dir in dirs[:limit]:
+            if sid in seen_grok:
+                continue
+            seen_grok.add(sid)
+            ts = datetime.datetime.fromtimestamp(mtime, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            records.append({
+                "provider": "grok",
+                "session_id": sid,
+                "updated_at": ts,
+                "directory": decoded_dir or resolved_dir,
+                "title": "Grok Build session",
+            })
+
+records.sort(key=lambda r: r.get("updated_at", ""), reverse=True)
+records = records[:limit]
+
+if mode == "discover":
+    print(records[0]["session_id"] if records else "")
+elif mode == "json":
+    print(json.dumps(records))
+else:
+    for r in records:
+        print("\t".join([
+            r.get("provider", ""),
+            r.get("session_id", ""),
+            r.get("updated_at", ""),
+            r.get("directory", ""),
+            r.get("title", ""),
+        ]))
+PY
+}
+
+discover_one() {
+  local provider=${1:?provider} directory=${2:?directory} sid=''
+  if command -v agent-workspaces >/dev/null 2>&1; then
+    sid=$(agent-workspaces discover-session "$provider" "$directory" 2>/dev/null || true)
+  fi
+  if [[ -z $sid ]]; then
+    sid=$(fallback_sessions_py discover "$provider" "$directory" 5 2>/dev/null || true)
+  fi
+  [[ -n $sid ]] && printf '%s\n' "$sid" || true
+}
+
+format_pane_label() {
+  local assign=${1:-WORKER} provider=${2:-agent} profile=${3:-trusted} branch=${4:-} sid=${5:-}
+  local label="${assign^^} · $provider [$profile]"
+  [[ -n $branch ]] && label+=" · $branch"
+  [[ -n $sid ]] && label+=" · sid:${sid:0:12}"
+  printf '%s' "$label"
+}
+
+refresh_workspace_sessions() {
+  local target_panel=${1:-} filter_wid='' s role assign prov prof wdir branch sid
+  if [[ -n $target_panel ]] && tmux has-session -t "=$target_panel" 2>/dev/null; then
+    filter_wid=$(tmux show-option -qv -t "$target_panel" @aw_workspace_id 2>/dev/null || true)
+  fi
+  while IFS=$'\t' read -r s wid role assign prov prof sid wdir branch; do
+    [[ -n $s && $role != panel ]] || continue
+    [[ -z $filter_wid || $wid == "$filter_wid" ]] || continue
+    if [[ -z $wdir ]]; then
+      wdir=$(tmux display-message -p -t "$s" '#{pane_current_path}' 2>/dev/null || true)
+    fi
+    if [[ -n $prov && -n $wdir ]]; then
+      local found=''
+      found=$(discover_one "$prov" "$wdir" || true)
+      if [[ -n $found ]]; then
+        sid=$found
+        tmux set-option -q -t "$s" @aw_provider_session_id "$sid" 2>/dev/null || true
+      fi
+    fi
+    if [[ -n $target_panel ]] && tmux has-session -t "=$target_panel" 2>/dev/null; then
+      local p_id t_sess new_label
+      while IFS=$'\t' read -r p_id t_sess; do
+        [[ $t_sess == "$s" ]] || continue
+        new_label=$(format_pane_label "${assign:-$role}" "${prov:-$role}" "${prof:-trusted}" "$branch" "$sid")
+        tmux set-option -p -q -t "$p_id" @aw_pane_label "$new_label" 2>/dev/null || true
+        tmux select-pane -t "$p_id" -T "$new_label" 2>/dev/null || true
+      done < <(tmux list-panes -t "$target_panel" -F $'#{pane_id}\t#{@aw_target_session}' 2>/dev/null || true)
+    fi
+  done < <(tmux list-sessions -F $'#{session_name}\t#{@aw_workspace_id}\t#{@aw_role}\t#{@aw_assignment_role}\t#{@aw_provider}\t#{@aw_profile}\t#{@aw_provider_session_id}\t#{@aw_workdir}\t#{@aw_branch}' 2>/dev/null || true)
+}
+
+collect_saved_tsv() {
+  local directory=${1:-} limit=${2:-40} out=''
+  if command -v agent-workspaces >/dev/null 2>&1; then
+    if [[ -n $directory ]]; then
+      out=$(agent-workspaces sessions-list "$directory" --limit "$limit" 2>/dev/null || true)
+    else
+      out=$(agent-workspaces sessions-list --all --limit "$limit" 2>/dev/null || true)
+    fi
+  fi
+  if [[ -z $out ]]; then
+    out=$(fallback_sessions_py tsv '' "$directory" "$limit" 2>/dev/null || true)
+  fi
+  [[ -n $out ]] && printf '%s\n' "$out" || true
+}
+
+list_combined() {
+  local directory='' filter_wid='' limit=40 json_mode=0
+  while (($#)); do
+    case "$1" in
+      --workspace) filter_wid=${2:?}; shift 2 ;;
+      --limit) limit=${2:?}; shift 2 ;;
+      --all) directory=''; shift ;;
+      --json) json_mode=1; shift ;;
+      *) directory=$1; shift ;;
+    esac
+  done
+
+  declare -A seen_live_sids=()
+  local rows=() s wid role assign prov prof sid wdir branch model effort updated title
+  while IFS=$'\t' read -r s wid role assign prov prof sid wdir branch model effort; do
+    [[ -n $s && -n $wid && $role != panel ]] || continue
+    [[ -z $filter_wid || $wid == "$filter_wid" ]] || continue
+    if [[ -z $wdir ]]; then
+      wdir=$(tmux display-message -p -t "$s" '#{pane_current_path}' 2>/dev/null || true)
+    fi
+    if [[ -n $directory && -z $filter_wid && -n $wdir && $wdir != "$directory" && $wdir != "$directory/"* ]]; then
+      continue
+    fi
+    [[ -n $sid ]] && seen_live_sids["$prov:$sid"]=1
+    updated="live"
+    title="${assign:-${role^^}} [${prof:-trusted}]${branch:+ · $branch}${model:+ · $model}"
+    rows+=("LIVE"$'\t'"${prov:-$role}"$'\t'"${sid:-(pending)}"$'\t'"$updated"$'\t'"$wdir"$'\t'"$title"$'\t'"$s"$'\t'"${assign:-$role}"$'\t'"${prof:-trusted}"$'\t'"$branch")
+  done < <(tmux list-sessions -F $'#{session_name}\t#{@aw_workspace_id}\t#{@aw_role}\t#{@aw_assignment_role}\t#{@aw_provider}\t#{@aw_profile}\t#{@aw_provider_session_id}\t#{@aw_workdir}\t#{@aw_branch}\t#{@aw_model}\t#{@aw_effort}' 2>/dev/null || true)
+
+  while IFS=$'\t' read -r prov sid updated wdir title; do
+    [[ -n $prov && -n $sid ]] || continue
+    [[ -n ${seen_live_sids["$prov:$sid"]:-} ]] && continue
+    rows+=("SAVED"$'\t'"$prov"$'\t'"$sid"$'\t'"$updated"$'\t'"$wdir"$'\t'"$title"$'\t'""$'\t'""$'\t'""$'\t'"")
+  done < <(collect_saved_tsv "$directory" "$limit")
+
+  if ((json_mode == 1)); then
+    if ((${#rows[@]} == 0)); then
+      printf '[]\n'
+    else
+      printf '%s\n' "${rows[@]}" | jq -Rsc '
+        split("\n") | map(select(length>0) | split("\t") | {
+          state: .[0],
+          provider: .[1],
+          session_id: .[2],
+          updated_at: .[3],
+          directory: .[4],
+          title: .[5],
+          tmux_session: .[6],
+          role: .[7],
+          profile: .[8],
+          branch: .[9]
+        })'
+    fi
+  else
+    ((${#rows[@]} == 0)) || printf '%s\n' "${rows[@]}"
+  fi
+}
+
+inspect_row() {
+  local state=${1:-} prov=${2:-} sid=${3:-} updated=${4:-} wdir=${5:-} title=${6:-} tmux_sess=${7:-} role=${8:-} prof=${9:-} branch=${10:-}
+  printf 'SESSION INSPECTOR\n'
+  printf '────────────────────────────────────────────────────────────\n'
+  printf 'State         %s%s\n' "$state" "${tmux_sess:+ ($tmux_sess)}"
+  printf 'Provider      %s\n' "$prov"
+  printf 'Session ID    %s\n' "$sid"
+  [[ -z $role ]] || printf 'Role          %s%s\n' "${role^^}" "${prof:+ [$prof]}"
+  [[ -z $branch ]] || printf 'Branch        %s\n' "$branch"
+  [[ -z $wdir ]] || printf 'Directory     %s\n' "$(short_path "$wdir")"
+  [[ -z $updated ]] || printf 'Updated       %s\n' "$updated"
+  [[ -z $title ]] || printf 'Summary       %s\n' "$title"
+  if [[ -n $sid && $sid != "(pending)" ]]; then
+    printf '\nResume CLI\n'
+    printf '  workspaces-open %q --yes --mode solo --providers %q --resume-session %q\n' "${wdir:-$PWD}" "$prov" "$sid"
+  fi
+}
+
+resume_in_panel_or_open() {
+  local panel_session=$1 prov=$2 sid=$3 wdir=$4
+  [[ -n $sid && $sid != "(pending)" ]] || return 1
+  if [[ -n $panel_session ]] && tmux has-session -t "=$panel_session" 2>/dev/null; then
+    local wid target_inner='' target_pane='' prof='pillar-writer' role='lead'
+    wid=$(tmux show-option -qv -t "$panel_session" @aw_workspace_id 2>/dev/null || true)
+    target_pane=$(tmux list-panes -t "$panel_session" -F $'#{pane_active}\t#{pane_id}\t#{@aw_target_session}' 2>/dev/null | awk -F '\t' '$1=="1" {print $2 "\t" $3; exit}')
+    target_inner=${target_pane#*$'\t'}
+    target_pane=${target_pane%%$'\t'*}
+    if [[ -n $target_inner ]] && tmux has-session -t "=$target_inner" 2>/dev/null; then
+      prof=$(tmux show-option -qv -t "$target_inner" @aw_profile 2>/dev/null || printf 'trusted')
+      role=$(tmux show-option -qv -t "$target_inner" @aw_role 2>/dev/null || printf '%s' "$prov")
+      local assign branch inner_pane cmd new_label
+      assign=$(tmux show-option -qv -t "$target_inner" @aw_assignment_role 2>/dev/null || printf 'LEAD')
+      branch=$(tmux show-option -qv -t "$target_inner" @aw_branch 2>/dev/null || true)
+      inner_pane=$(tmux list-panes -t "$target_inner" -F '#{pane_id}' 2>/dev/null | head -1)
+      cmd=$(agent-workspaces provider-command "$prov" resume "${prof:-trusted}" "$sid" '' "$role" "$wid" 2>/dev/null || printf '%q --resume %q' "$prov" "$sid")
+      tmux set-option -q -t "$target_inner" @aw_provider "$prov"
+      tmux set-option -q -t "$target_inner" @aw_provider_session_id "$sid"
+      new_label=$(format_pane_label "$assign" "$prov" "${prof:-trusted}" "$branch" "$sid")
+      [[ -z $target_pane ]] || {
+        tmux set-option -p -q -t "$target_pane" @aw_pane_label "$new_label" 2>/dev/null || true
+        tmux select-pane -t "$target_pane" -T "$new_label" 2>/dev/null || true
+      }
+      if [[ -n $inner_pane ]]; then
+        tmux send-keys -t "$inner_pane" C-c 2>/dev/null || true
+        sleep 0.25
+        tmux send-keys -t "$inner_pane" -l -- "$cmd"
+        tmux send-keys -t "$inner_pane" Enter
+      fi
+      return 0
+    fi
+  fi
+
+  local open_bin="$script_dir/workspaces-open"
+  [[ -x $open_bin ]] || open_bin=$(command -v workspaces-open || true)
+  [[ -n $open_bin ]] || return 1
+  local target_repo=${wdir:-$PWD}
+  local pillar_arg=()
+  if [[ $(basename "$(dirname "$target_repo")") == pillars ]]; then
+    pillar_arg=(--pillar "$(basename "$target_repo")")
+    target_repo=$(git -C "$target_repo" rev-parse --git-common-dir 2>/dev/null || printf '%s' "$target_repo")
+    [[ $(basename "$target_repo") == .git ]] && target_repo=$(dirname "$target_repo")
+  fi
+  exec "$open_bin" "$target_repo" "${pillar_arg[@]}" --yes --mode solo --providers "$prov" --resume-session "$sid"
+}
+
+interactive_browser() {
+  local panel_session=${1:-} explicit_dir=${2:-}
+  if [[ -z $panel_session && -n ${TMUX:-} ]]; then
+    local cur
+    cur=$(tmux display-message -p '#S' 2>/dev/null || true)
+    if [[ -n $cur ]] && [[ $(tmux show-option -qv -t "$cur" @aw_role 2>/dev/null || true) == panel ]]; then
+      panel_session=$cur
+    fi
+  fi
+
+  local wid='' base_dir=$explicit_dir global_scope=0 toast=''
+  if [[ -n $panel_session ]] && tmux has-session -t "=$panel_session" 2>/dev/null; then
+    wid=$(tmux show-option -qv -t "$panel_session" @aw_workspace_id 2>/dev/null || true)
+    if [[ -z $base_dir ]]; then
+      base_dir=$(tmux show-option -qv -t "$panel_session" @aw_pillar_path 2>/dev/null || true)
+      [[ -n $base_dir ]] || base_dir=$(tmux show-option -qv -t "$panel_session" @aw_repository 2>/dev/null || true)
+    fi
+    refresh_workspace_sessions "$panel_session" || true
+  elif [[ -z $base_dir ]]; then
+    base_dir=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)
+  fi
+
+  local self_bin="$script_dir/$(basename "$0")"
+  while :; do
+    local query_args=() scope_label
+    if ((global_scope == 1)); then
+      query_args=(--all --limit 60)
+      scope_label="all directories"
+    else
+      [[ -z $wid ]] || query_args+=(--workspace "$wid")
+      [[ -z $base_dir ]] || query_args+=("$base_dir")
+      query_args+=(--limit 40)
+      scope_label=$(short_path "${base_dir:-all}")
+    fi
+
+    local display_rows=() state prov sid updated wdir title tmux_sess role prof branch
+    while IFS=$'\t' read -r state prov sid updated wdir title tmux_sess role prof branch; do
+      [[ -n $state ]] || continue
+      local badge="[SAVED]"
+      [[ $state == LIVE ]] && badge="[LIVE] "
+      local short_sid=$sid
+      ((${#short_sid} > 20)) && short_sid="${short_sid:0:18}.."
+      local label
+      label=$(printf '%s %-6s  %-20s  %-20s  %s' "$badge" "${prov^^}" "$short_sid" "${updated:0:19}" "${title:0:52}")
+      display_rows+=("$label"$'\t'"$state"$'\t'"$prov"$'\t'"$sid"$'\t'"$updated"$'\t'"$wdir"$'\t'"$title"$'\t'"$tmux_sess"$'\t'"$role"$'\t'"$prof"$'\t'"$branch")
+    done < <(list_combined "${query_args[@]}")
+
+    if ((${#display_rows[@]} == 0)); then
+      display_rows+=("[NONE]  No sessions recorded in $scope_label (press ctrl-g for all directories)"$'\t'"NONE"$'\t'""$'\t'""$'\t'""$'\t'"$base_dir"$'\t'""$'\t'""$'\t'""$'\t'""$'\t'"")
+    fi
+
+    local header="Scope: $scope_label | enter actions · ctrl-y copy id · ctrl-r refresh · ctrl-g toggle all · esc close"
+    [[ -z $toast ]] || { header="$toast  ||  $header"; toast=''; }
+
+    local preview_cmd
+    preview_cmd="$(printf '%q' "$self_bin") inspect {2} {3} {4} {5} {6} {7} {8} {9} {10} {11}"
+
+    local out key picked
+    out=$(printf '%s\n' "${display_rows[@]}" | fzf \
+      --delimiter=$'\t' --with-nth=1 \
+      --layout=reverse --no-border --info=inline-right --highlight-line \
+      --pointer='>' --prompt='Sessions  ' --separator='─' --scrollbar='│' \
+      --header="$header" \
+      --expect=enter,ctrl-y,ctrl-r,ctrl-g \
+      --preview="$preview_cmd" \
+      --preview-window='down,48%,border-top,wrap') || exit 0
+
+    key=$(sed -n '1p' <<<"$out")
+    picked=$(sed -n '2p' <<<"$out")
+    [[ -n $picked ]] || { picked=$key; key=enter; }
+
+    case "$key" in
+      ctrl-g)
+        global_scope=$((1 - global_scope))
+        continue
+        ;;
+      ctrl-r)
+        refresh_workspace_sessions "$panel_session" || true
+        toast="Refreshed live Session IDs"
+        continue
+        ;;
+    esac
+
+    IFS=$'\t' read -r _ state prov sid updated wdir title tmux_sess role prof branch <<<"$picked"
+    [[ $state == NONE ]] && continue
+
+    if [[ $key == ctrl-y ]]; then
+      if [[ -n $sid && $sid != "(pending)" ]] && copy_clipboard "$sid"; then
+        toast="Copied Session ID: $sid"
+      else
+        toast="No Session ID available yet (press ctrl-r to refresh)"
+      fi
+      continue
+    fi
+
+    local actions=()
+    [[ -n $sid && $sid != "(pending)" ]] && actions+=("Copy Session ID ($sid)")
+    if [[ $state == LIVE && -n $panel_session && -n $tmux_sess ]]; then
+      actions+=("Focus live pane ($tmux_sess)")
+    elif [[ $state == LIVE && -n $tmux_sess ]]; then
+      actions+=("Attach live tmux session ($tmux_sess)")
+    fi
+    if [[ -n $sid && $sid != "(pending)" ]]; then
+      actions+=("Resume Session ID ($prov · $sid)")
+    fi
+    actions+=("Refresh live Session IDs" "Back")
+
+    local chosen_action=''
+    if command -v gum >/dev/null 2>&1; then
+      chosen_action=$(printf '%s\n' "${actions[@]}" | gum choose --header="$prov · $sid") || continue
+    else
+      chosen_action=$(printf '%s\n' "${actions[@]}" | fzf --layout=reverse --prompt='Action  ' --pointer='>') || continue
+    fi
+
+    case "$chosen_action" in
+      "Copy Session ID"*)
+        copy_clipboard "$sid" || true
+        toast="Copied Session ID: $sid"
+        ;;
+      "Focus live pane"*)
+        local p_id t_sess
+        while IFS=$'\t' read -r p_id t_sess; do
+          if [[ $t_sess == "$tmux_sess" ]]; then
+            tmux select-pane -t "$p_id" 2>/dev/null || true
+            exit 0
+          fi
+        done < <(tmux list-panes -t "$panel_session" -F $'#{pane_id}\t#{@aw_target_session}' 2>/dev/null || true)
+        exit 0
+        ;;
+      "Attach live tmux session"*)
+        if [[ -n ${TMUX:-} ]]; then
+          exec tmux switch-client -t "$tmux_sess"
+        else
+          exec tmux attach-session -t "$tmux_sess"
+        fi
+        ;;
+      "Resume Session ID"*)
+        resume_in_panel_or_open "$panel_session" "$prov" "$sid" "$wdir"
+        exit 0
+        ;;
+      "Refresh live Session IDs")
+        refresh_workspace_sessions "$panel_session" || true
+        toast="Refreshed live Session IDs"
+        ;;
+    esac
+  done
+}
+
+install_binding() {
+  local self_bin="$script_dir/$(basename "$0")" runner='' existing true_cmd
+  if [[ -x $self_bin ]]; then
+    runner=$(printf '%q' "$self_bin")
+  elif [[ -f $self_bin ]]; then
+    runner="bash $(printf '%q' "$self_bin")"
+  elif self_bin=$(command -v panel-sessions 2>/dev/null || true) && [[ -n $self_bin ]]; then
+    runner=$(printf '%q' "$self_bin")
+  fi
+  [[ -n $runner ]] || return 0
+  existing=$(tmux list-keys -T prefix s 2>/dev/null || true)
+  if [[ -z $existing || $existing == *choose-tree* || $existing == *panel-sessions* ]]; then
+    true_cmd="display-popup -E -w 108 -h 32 $runner popup '#{session_name}'"
+    tmux bind-key -T prefix s if-shell -F '#{==:#{@aw_role},panel}' "$true_cmd" 'choose-tree -Zs'
+  fi
+  existing=$(tmux list-keys -T prefix z 2>/dev/null || true)
+  if [[ -z $existing || $existing == *resize-pane* ]]; then
+    tmux bind-key -T prefix z resize-pane -Z
+  fi
+}
+
+cmd=${1:-popup}
+shift || true
+case "$cmd" in
+  popup) interactive_browser "${1:-}" '' ;;
+  browse) interactive_browser '' "${1:-}" ;;
+  list) list_combined "$@" ;;
+  discover-one) discover_one "${1:?provider}" "${2:?directory}" ;;
+  refresh) refresh_workspace_sessions "${1:-}" ;;
+  copy)
+    sid=${1:?session id required}
+    copy_clipboard "$sid"
+    printf 'Copied Session ID: %s\n' "$sid"
+    ;;
+  inspect) inspect_row "$@" ;;
+  install-binding) install_binding ;;
+  -h|--help|help)
+    printf 'Usage: panel-sessions [popup [PANEL_SESSION] | browse [DIR] | list [DIR] [--json] | refresh [PANEL_SESSION] | copy SESSION_ID | discover-one PROVIDER DIR | install-binding]\n'
+    ;;
+  *)
+    printf 'Unknown panel-sessions subcommand: %s\n' "$cmd" >&2
+    exit 2
+    ;;
+esac

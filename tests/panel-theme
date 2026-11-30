@@ -3,6 +3,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 bin=$root/compat/portable/panel-theme
+sessions_bin=$root/compat/portable/panel-sessions
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -36,8 +37,11 @@ chmod +x "$tmp/tmux"
 
 log=$tmp/tmux.log
 PATH="$tmp:$PATH" TMUX_LOG=$log "$bin" apply agents tokyo-night
+grep -q 'status on' "$log"
+grep -q 'status-position bottom' "$log"
 grep -q 'status-style bg=#1a1b26,fg=#a9b1d6' "$log"
 grep -q 'status-left-style bg=#7aa2f7,fg=#1a1b26' "$log"
+grep -q 'pane-border-status top' "$log"
 grep -q 'pane-active-border-style fg=#7aa2f7' "$log"
 grep -q '@aw_panel_theme tokyo-night' "$log"
 if grep -q omarchy-theme-set "$log"; then
@@ -73,8 +77,79 @@ if XDG_CONFIG_HOME=$config "$bin" current >/dev/null; then
   exit 1
 fi
 
-bash -n "$root/compat/portable/workspaces-open" "$root/compat/bin/omarchy-tmux-panel" "$bin"
+# Verify keybindings registered by panel-theme and panel-sessions
+: >"$log"
+PATH="$tmp:$PATH" TMUX_LOG=$log "$bin" install-binding
+grep -q 'bind-key -T prefix t' "$log"
+grep -q 'bind-key -T prefix z resize-pane -Z' "$log"
+
+: >"$log"
+PATH="$tmp:$PATH" TMUX_LOG=$log bash "$sessions_bin" install-binding
+grep -q 'bind-key -T prefix s' "$log"
+grep -q 'panel-sessions' "$log"
+
+# Verify panel-sessions discovers agy, claude, and grok session IDs in isolated HOME
+fake_home=$tmp/fake-home
+proj_dir=$tmp/project-alpha
+mkdir -p "$fake_home/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs"
+mkdir -p "$proj_dir"
+proj_real=$(cd "$proj_dir" && pwd -P)
+cat >"$fake_home/.gemini/antigravity-cli/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript.jsonl" <<JSONL
+{"step_index":0,"type":"SYSTEM","content":"Command Working Directory: $proj_real"}
+{"step_index":1,"type":"USER_INPUT","content":"<USER_REQUEST>Build pillar session resume</USER_REQUEST>"}
+JSONL
+
+# Isolate from host agent-workspaces CLI to exercise panel-sessions native discovery
+cat >"$tmp/agent-workspaces" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod +x "$tmp/agent-workspaces"
+
+discovered_agy=$(HOME=$fake_home PATH="$tmp:$PATH" TMUX_LOG=$log bash "$sessions_bin" discover-one agy "$proj_real")
+test "$discovered_agy" = "11111111-2222-3333-4444-555555555555"
+
+sessions_json=$(HOME=$fake_home PATH="$tmp:$PATH" TMUX_LOG=$log bash "$sessions_bin" list "$proj_real" --json)
+test "$(jq -r '.[0].provider + ":" + .[0].session_id' <<<"$sessions_json")" = "agy:11111111-2222-3333-4444-555555555555"
+grep -q "Build pillar session resume" <<<"$sessions_json"
+
+# Verify install-macos wrapper_path precedence and --skip-brew CLI support
+bash "$root/packaging/install-macos" --help | grep -q -- '--skip-brew'
+grep -q 'wrapper_path="\$HOME/.local/bin:\$HOME/.local/share/mise/shims:\$HOME/.cargo/bin:' "$root/packaging/install-macos"
+
+bash -n \
+  "$root/compat/portable/workspaces-open" \
+  "$root/compat/portable/workspaces" \
+  "$root/compat/portable/panel-sessions" \
+  "$root/compat/portable/panel-theme" \
+  "$root/packaging/install-macos" \
+  "$root/compat/bin/omarchy-tmux-panel"
+
 grep -q 'panel-theme' "$root/compat/portable/workspaces-open"
 grep -q 'ctrl-t' "$root/compat/bin/omarchy-tmux-panel"
 
-printf 'ok - panel theme list is the Omarchy basic set and apply paints only the tmux panel\n'
+# Enforce strict zero-emoji policy across Track 2 shell & packaging scripts
+python3 - "$root" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+targets = [
+    root / "compat/portable/workspaces-open",
+    root / "compat/portable/workspaces",
+    root / "compat/portable/panel-theme",
+    root / "compat/portable/panel-sessions",
+    root / "packaging/install-macos",
+    root / "tests/pillar-mode",
+    root / "tests/panel-theme",
+]
+allowed_non_ascii = set("·─│├└╭╮╰╯")
+for path in targets:
+    text = path.read_text(encoding="utf-8")
+    for idx, ch in enumerate(text):
+        cp = ord(ch)
+        if cp > 127 and ch not in allowed_non_ascii:
+            raise SystemExit(f"Disallowed non-ASCII/emoji char U+{cp:04X} ({ch!r}) in {path}")
+PY
+
+printf 'ok - panel theme, panel-sessions inspector, install-macos PATH, and zero-emoji policy verified\n'

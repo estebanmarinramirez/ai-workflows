@@ -1,9 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+script_dir=$(cd "$(dirname "$0")" && pwd)
+for extra_dir in "$HOME/.local/bin" "$HOME/.local/share/mise/shims" "$HOME/.cargo/bin" "/opt/homebrew/bin"; do
+  [[ -d $extra_dir && ":$PATH:" != *":$extra_dir:"* ]] && PATH="$PATH:$extra_dir"
+done
+export PATH
+
 config_root="${XDG_CONFIG_HOME:-$HOME/.config}/agent-workspaces"
 data_root="${XDG_DATA_HOME:-$HOME/.local/share}/agent-workspaces"
 shopt -s nullglob
+
+run_panel_sessions() {
+  local helper="$script_dir/panel-sessions"
+  if [[ -x $helper ]]; then
+    "$helper" "$@"
+  elif [[ -f $helper ]]; then
+    bash "$helper" "$@"
+  elif command -v panel-sessions >/dev/null 2>&1; then
+    panel-sessions "$@"
+  else
+    printf 'panel-sessions helper is not installed.\n' >&2
+    return 1
+  fi
+}
 
 git_common_dir() {
   local root common
@@ -125,24 +145,27 @@ changed_count() {
 live_count() {
   local id=$1 sessions
   [[ -n $id ]] || { printf '0'; return; }
-  sessions=$(tmux list-sessions -F '#{@aw_workspace_id}' 2>/dev/null || true)
-  awk -v id="$id" '$0 == id {count++} END {print count+0}' <<<"$sessions"
+  sessions=$(tmux list-sessions -F '#{@aw_workspace_id}\t#{@aw_role}' 2>/dev/null || true)
+  awk -F '\t' -v id="$id" '$1 == id && $2 != "panel" {count++} END {print count+0}' <<<"$sessions"
 }
 
 render_workspace_manifest() {
-  local manifest=$1 set_root set_name workspace_id layout_mode role_count live i role provider custom_tree role_profile path branch changes marker has_orchestrator=false
+  local manifest=$1 set_root set_name workspace_id layout_mode panel_mode role_count expected_total live i role provider custom_tree role_profile path branch changes marker show_orchestrator=false
   set_root=$(dirname "$manifest")
   set_name=$(jq -r '.set // empty' "$manifest")
   [[ -n $set_name ]] || set_name=$(basename "$set_root")
   workspace_id=$(jq -r '.workspace_id // empty' "$manifest")
   layout_mode=$(jq -r '.layout_mode // empty' "$manifest")
+  panel_mode=$(jq -r '.panel_mode // "grid"' "$manifest")
   role_count=$(jq -r '(.agents // [])|length' "$manifest")
-  [[ -d $set_root/.orchestrator ]] && has_orchestrator=true
+  [[ $panel_mode == grid && -d $set_root/.orchestrator ]] && show_orchestrator=true
+  expected_total=$role_count
+  [[ $show_orchestrator == true ]] && expected_total=$((role_count + 1))
   live=$(live_count "$workspace_id")
   if [[ $layout_mode == pillar ]]; then
-    printf '\033[1m▾ %s\033[0m  ·  pillar mode  ·  %s/%s sessions live\n' "$set_name" "$live" "$((role_count + 1))"
+    printf '\033[1m> %s\033[0m  ·  pillar [%s]  ·  %s/%s sessions live\n' "$set_name" "$panel_mode" "$live" "$expected_total"
   else
-    printf '\033[1m▾ %s\033[0m  ·  %s/%s sessions live\n' "$set_name" "$live" "$((role_count + 1))"
+    printf '\033[1m> %s\033[0m  ·  [%s]  ·  %s/%s sessions live\n' "$set_name" "$panel_mode" "$live" "$expected_total"
   fi
   local roles=()
   mapfile -t roles < <(jq -r '.agents[]? | [.role,.provider,(.worktree // ""),(.profile // "")] | @tsv' "$manifest")
@@ -154,14 +177,14 @@ render_workspace_manifest() {
       changes=$(changed_count "$path")
       [[ $changes == 0 ]] || branch+=" · $changes changed"
       [[ -z $role_profile ]] || branch+=" · $role_profile"
-      if [[ $has_orchestrator == true || $i != $((${#roles[@]} - 1)) ]]; then marker='├─'; else marker='└─'; fi
+      if [[ $show_orchestrator == true || $i != $((${#roles[@]} - 1)) ]]; then marker='├─'; else marker='└─'; fi
       printf '  %s %-11s  %-8s  %s\n' "$marker" "$role" "$provider" "$branch"
     else
-      if [[ $has_orchestrator == true || $i != $((${#roles[@]} - 1)) ]]; then marker='├─'; else marker='└─'; fi
+      if [[ $show_orchestrator == true || $i != $((${#roles[@]} - 1)) ]]; then marker='├─'; else marker='└─'; fi
       printf '  %s %-11s  %-8s  missing worktree\n' "$marker" "$role" "$provider"
     fi
   done
-  [[ $has_orchestrator == true ]] && printf '  └─ %-11s  %s\n' orchestrator "$(jq -r '.orchestrator_provider // "configured provider"' "$config_root/config.json" 2>/dev/null || printf 'configured provider')"
+  [[ $show_orchestrator == true ]] && printf '  └─ %-11s  %s\n' orchestrator "$(jq -r '.orchestrator_provider // "configured provider"' "$config_root/config.json" 2>/dev/null || printf 'configured provider')"
   return 0
 }
 
@@ -269,12 +292,30 @@ render_repository_preview() {
 
 preview() {
   local selection=$1 repository_id record repository index path branch head changes label pillar_name
+  if [[ $selection == curpillar:* ]]; then
+    pillar_name=${selection#curpillar:}
+    repository=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)
+    [[ -n $repository ]] && render_pillar_preview "$repository" "$pillar_name"
+    return 0
+  fi
   if [[ $selection == pillar:* ]]; then
     pillar_name=${selection##*:}; repository_id=${selection#pillar:}; repository_id=${repository_id%:*}
     record=$(agent-workspaces catalog show | jq -c --arg id "$repository_id" '.repositories[] | select(.id==$id)')
     [[ -n $record ]] || return 0
     repository=$(jq -r '.local_path // empty' <<<"$record")
     [[ -n $repository ]] && render_pillar_preview "$repository" "$pillar_name"
+    return 0
+  fi
+  if [[ $selection == session:* ]]; then
+    local rest=${selection#session:} s_state s_prov s_sid s_dir
+    IFS='|' read -r s_state s_prov s_sid s_dir <<<"$rest"
+    run_panel_sessions inspect "$s_state" "$s_prov" "$s_sid" "" "$s_dir" "" "" "" "" "" || true
+    return 0
+  fi
+  if [[ $selection == __saved_sessions__ ]]; then
+    printf 'SAVED & LIVE AGENT SESSIONS\n'
+    printf '────────────────────────────────────────────────────\n'
+    run_panel_sessions list "" --limit 12 | awk -F '\t' '{ printf "[%-5s] %-6s  %-22s  %s\n", $1, $2, substr($3,1,20), $6 }' || true
     return 0
   fi
   if [[ $selection == wt:* ]]; then
@@ -325,25 +366,39 @@ preview() {
   [[ -n $repository ]] && render_repository_preview "$repository"
 }
 
-if [[ ${1:-} == pillars ]]; then
-  discover_pillars "${2:-$PWD}"
-  for i in "${!PILLAR_NAMES[@]}"; do
-    printf '%s\t%s\t%s\t%s\n' "${PILLAR_NAMES[$i]}" "${PILLAR_PATHS[$i]}" "${PILLAR_BRANCHES[$i]}" "${PILLAR_IDS[$i]}"
-  done
-  exit 0
-fi
-if [[ ${1:-} == preview ]]; then preview "${2:-}"; exit 0; fi
-if [[ ${1:-} == preview-pillar ]]; then
-  render_pillar_preview "${2:?repository}" "${3:?pillar}"
-  exit 0
-fi
-if [[ ${1:-} == preview-set ]]; then
-  repository=${2:?repository}; selection=${3:?selection}; index=${selection##*:}
-  [[ $index =~ ^[0-9]+$ ]] || exit 0
-  load_workspace_manifests "$repository"
-  ((index < ${#WORKSPACE_MANIFESTS[@]})) && render_workspace_manifest "${WORKSPACE_MANIFESTS[$index]}"
-  exit 0
-fi
+case "${1:-}" in
+  pillars)
+    discover_pillars "${2:-$PWD}"
+    for i in "${!PILLAR_NAMES[@]}"; do
+      printf '%s\t%s\t%s\t%s\n' "${PILLAR_NAMES[$i]}" "${PILLAR_PATHS[$i]}" "${PILLAR_BRANCHES[$i]}" "${PILLAR_IDS[$i]}"
+    done
+    exit 0
+    ;;
+  sessions)
+    shift
+    exec "$script_dir/panel-sessions" browse "${1:-}" 2>/dev/null || run_panel_sessions browse "${1:-}"
+    exit 0
+    ;;
+  preview)
+    preview "${2:-}"
+    exit 0
+    ;;
+  preview-pillar)
+    render_pillar_preview "${2:?repository}" "${3:?pillar}"
+    exit 0
+    ;;
+  preview-set)
+    repository=${2:?repository}; selection=${3:?selection}; index=${selection##*:}
+    [[ $index =~ ^[0-9]+$ ]] || exit 0
+    load_workspace_manifests "$repository"
+    ((index < ${#WORKSPACE_MANIFESTS[@]})) && render_workspace_manifest "${WORKSPACE_MANIFESTS[$index]}"
+    exit 0
+    ;;
+  -h|--help)
+    printf 'Usage: workspaces [pillars [DIR] | sessions [DIR] | preview KEY | preview-pillar REPO PILLAR]\n'
+    exit 0
+    ;;
+esac
 
 for dependency in git jq tmux fzf gum agent-workspaces workspaces-open; do
   command -v "$dependency" >/dev/null 2>&1 || { printf 'Required command is missing: %s\n' "$dependency" >&2; exit 1; }
@@ -366,18 +421,18 @@ choose_workspace_set() {
   local repository=$1 index manifest providers active selection new_name
   load_workspace_manifests "$repository"
   CHOSEN_MANIFEST=''
-  local set_rows=("__new__"$'\t'"＋ New collaboration set…")
+  local set_rows=("__new__"$'\t'"+ New collaboration set...")
   for index in "${!WORKSPACE_MANIFESTS[@]}"; do
     manifest=${WORKSPACE_MANIFESTS[$index]}
-    providers=$(jq -r '[.agents[]?.provider] | group_by(.) | map(.[0] + (if length>1 then " ×" + (length|tostring) else "" end)) | join(" + ")' "$manifest")
+    providers=$(jq -r '[.agents[]?.provider] | group_by(.) | map(.[0] + (if length>1 then " x" + (length|tostring) else "" end)) | join(" + ")' "$manifest")
     active=$(live_count "$(jq -r '.workspace_id // empty' "$manifest")")
-    set_rows+=("set:$index"$'\t'"▾ ${WORKSPACE_NAMES[$index]} · ${providers:-no workers} · $active live · $(short_path "${WORKSPACE_REPOSITORIES[$index]}")")
+    set_rows+=("set:$index"$'\t'"> ${WORKSPACE_NAMES[$index]} · ${providers:-no workers} · $active live · $(short_path "${WORKSPACE_REPOSITORIES[$index]}")")
   done
   local set_preview
   set_preview=$(printf 'workspaces preview-set %q {1}' "$repository")
   selection=$(printf '%s\n' "${set_rows[@]}" | fzf \
     --delimiter=$'\t' --with-nth=2 --accept-nth=1 --layout=reverse --no-border \
-    --info=inline-right --highlight-line --pointer='›' --prompt='Worktree set  ' \
+    --info=inline-right --highlight-line --pointer='>' --prompt='Worktree set  ' \
     --separator='─' --scrollbar='│' --header='Choose a saved collaboration set or create one' \
     --preview="$set_preview" --preview-window='right,55%,border-left,wrap') || return 1
   if [[ $selection == __new__ ]]; then
@@ -406,8 +461,8 @@ choose_pillar() {
   p_preview=$(printf 'workspaces preview-pillar %q {1}' "$primary")
   picked=$(printf '%s\n' "${rows[@]}" | fzf \
     --delimiter=$'\t' --with-nth=2 --accept-nth=1 --layout=reverse --no-border \
-    --info=inline-right --highlight-line --pointer='›' --prompt='Pillar  ' \
-    --separator='─' --scrollbar='│' --header='Choose a pillar checkout (lead: pillar-writer, reviewers: pillar-reader)' \
+    --info=inline-right --highlight-line --pointer='>' --prompt='Pillar  ' \
+    --separator='─' --scrollbar='│' --header='Choose a pillar checkout (configure Solo / Pair / Grid / Session ID)' \
     --preview="$p_preview" --preview-window='right,55%,border-left,wrap') || return 1
   [[ -n $picked ]] || return 1
   exec workspaces-open "$primary" --pillar "$picked"
@@ -435,7 +490,7 @@ open_repository() {
   local repository=$1 action options=()
   discover_pillars "$repository"
   ((${#PILLAR_NAMES[@]} == 0)) || options+=('Open pillar cockpit')
-  options+=('Open or create collaboration set' 'Open repository terminal' 'Back')
+  options+=('Open or create collaboration set' 'Saved agent sessions (Session IDs)' 'Open repository terminal' 'Back')
   action=$(printf '%s\n' "${options[@]}" |
     gum choose --header="$(basename "$repository") · repository") || return 0
   case "$action" in
@@ -445,6 +500,9 @@ open_repository() {
     'Open or create collaboration set')
       choose_workspace_set "$repository" || return 0
       exec_manifest_or_set "${CHOSEN_MANIFEST:-}" "$CHOSEN_REPOSITORY" "$CHOSEN_SET"
+      ;;
+    'Saved agent sessions (Session IDs)')
+      run_panel_sessions browse "$repository" || return 0
       ;;
     'Open repository terminal') open_terminal_here "$repository" ;;
   esac
@@ -459,10 +517,11 @@ open_pillar_entry() {
   done
   ((idx >= 0)) || return 0
   p_path=${PILLAR_PATHS[$idx]}; p_branch=${PILLAR_BRANCHES[$idx]}
-  action=$(printf '%s\n' 'Open pillar cockpit' 'Open pillar in terminal' 'Back' |
+  action=$(printf '%s\n' 'Configure & launch pillar session' 'Saved sessions in this pillar (Session IDs)' 'Open pillar in terminal' 'Back' |
     gum choose --header="$(basename "$primary") · $p_branch") || return 0
   case "$action" in
-    'Open pillar cockpit') exec workspaces-open "$primary" --pillar "$pillar_name" ;;
+    'Configure & launch pillar session') exec workspaces-open "$primary" --pillar "$pillar_name" ;;
+    'Saved sessions in this pillar (Session IDs)') run_panel_sessions browse "$p_path" || return 0 ;;
     'Open pillar in terminal') open_terminal_here "$p_path" ;;
   esac
 }
@@ -472,13 +531,14 @@ open_branch_worktree() {
   read_worktrees "$repository"
   ((index < ${#WORKTREE_PATHS[@]})) || return 0
   local path=${WORKTREE_PATHS[$index]} branch=${WORKTREE_BRANCHES[$index]} action
-  action=$(printf '%s\n' 'Open branch in terminal' 'Start collaboration from this branch' 'Back' |
+  action=$(printf '%s\n' 'Open branch in terminal' 'Start collaboration from this branch' 'Saved sessions in this branch' 'Back' |
     gum choose --header="$(basename "$repository") · $branch") || return 0
   case "$action" in
     'Open branch in terminal')
       [[ -d $path ]] && open_terminal_here "$path" || { printf 'Worktree folder is missing: %s\n' "$path" >&2; sleep 1; }
       ;;
     'Start collaboration from this branch') launch_from_worktree "$path" "$branch" ;;
+    'Saved sessions in this branch') run_panel_sessions browse "$path" || return 0 ;;
   esac
 }
 
@@ -492,7 +552,7 @@ append_repository_group() {
     select($kind==$availability) | .id
   ' <<<"$catalog")
   ((${#ids[@]})) || return 0
-  rows+=("__group_${availability}__"$'\t'"▾  $heading  · ${#ids[@]}")
+  rows+=("__group_${availability}__"$'\t'">  $heading  · ${#ids[@]}")
   local repo_index=0
   for id in "${ids[@]}"; do
     record=$(jq -c --arg id "$id" '.repositories[] | select(.id==$id)' <<<"$catalog")
@@ -505,10 +565,10 @@ append_repository_group() {
     [[ -z $repository ]] || { load_workspace_manifests "$repository"; set_count=${#WORKSPACE_MANIFESTS[@]}; }
     ((repo_index+=1)); connector='├─'; spine='│'
     if ((repo_index == ${#ids[@]})); then connector='└─'; spine=' '; fi
-    case "$availability" in local-remote) icon='◉' ;; local-only) icon='◌' ;; *) icon='◇' ;; esac
+    case "$availability" in local-remote) icon='[*]' ;; local-only) icon='[o]' ;; *) icon='[-]' ;; esac
     local path_label=''
     [[ -z $repository ]] || path_label=" · $(short_path "$repository")"
-    local label="$icon  $name  ·  $branch · $changed · $worktree_count worktrees · $set_count agent sets$path_label"
+    local label="$icon $name  ·  $branch · $changed · $worktree_count worktrees · $set_count agent sets$path_label"
     rows+=("$id"$'\t'"   $connector $label")
     [[ -n $repository ]] || continue
 
@@ -574,7 +634,7 @@ append_repository_group() {
       local set_index=0 manifest set_label providers active wid
       for set_index in "${!WORKSPACE_MANIFESTS[@]}"; do
         manifest=${WORKSPACE_MANIFESTS[$set_index]}
-        providers=$(jq -r '[.agents[]?.provider] | group_by(.) | map(.[0] + (if length>1 then " ×" + (length|tostring) else "" end)) | join(" + ")' "$manifest")
+        providers=$(jq -r '[.agents[]?.provider] | group_by(.) | map(.[0] + (if length>1 then " x" + (length|tostring) else "" end)) | join(" + ")' "$manifest")
         wid=$(jq -r '.workspace_id // empty' "$manifest"); active=$(live_count "$wid")
         set_label="${WORKSPACE_NAMES[$set_index]} · ${providers:-no workers} · $active live"
         ((set_index == ${#WORKSPACE_MANIFESTS[@]} - 1)) && tree_connector='└─' || tree_connector='├─'
@@ -584,21 +644,35 @@ append_repository_group() {
   done
 }
 
-for dependency in git jq tmux fzf gum agent-workspaces workspaces-open; do
-  command -v "$dependency" >/dev/null 2>&1 || { printf 'Required command is missing: %s\n' "$dependency" >&2; exit 1; }
-done
+append_recent_sessions() {
+  local s_rows=() s_state s_prov s_sid s_upd s_dir s_title
+  while IFS=$'\t' read -r s_state s_prov s_sid s_upd s_dir s_title _; do
+    [[ -n $s_prov && -n $s_sid && $s_sid != "(pending)" ]] || continue
+    s_rows+=("$s_state|$s_prov|$s_sid|$s_dir"$'\t'"[$s_state] $s_prov · sid:${s_sid:0:12} · ${s_upd:0:16} · $(short_path "${s_dir:-$PWD}") · ${s_title:0:40}")
+  done < <(run_panel_sessions list "" --limit 8 2>/dev/null || true)
+  ((${#s_rows[@]})) || return 0
+  rows+=("__group_recent_sessions__"$'\t'">  Saved & Live Agent Sessions  · ${#s_rows[@]}")
+  local idx conn key label
+  for idx in "${!s_rows[@]}"; do
+    ((idx == ${#s_rows[@]} - 1)) && conn='└─' || conn='├─'
+    key=${s_rows[$idx]%%$'\t'*}
+    label=${s_rows[$idx]#*$'\t'}
+    rows+=("session:$key"$'\t'"   $conn $label")
+  done
+}
 
 agent-workspaces catalog refresh >/dev/null
 
 while :; do
   catalog=$(agent-workspaces catalog show)
   rows=(
-    $'__group_actions__\t▾  Actions'
+    $'__group_actions__\t>  Actions'
+    $'__saved_sessions__\t   ├─ Saved & live agent sessions (Session IDs)'
+    $'__sessions__\t   ├─ Tmux sessions'
+    $'__dashboard__\t   ├─ Workflow dashboard'
     $'__refresh_local__\t   ├─ Refresh local repository catalog'
     $'__refresh_github__\t   ├─ Refresh GitHub repository catalog'
     $'__add__\t   ├─ Register a local repository path'
-    $'__dashboard__\t   ├─ Workflow dashboard'
-    $'__sessions__\t   ├─ Tmux sessions'
   )
   current_repository=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)
   if [[ -n $current_repository ]]; then
@@ -608,6 +682,22 @@ while :; do
   else
     rows+=(__provider_health__$'\t''   └─ Provider health')
   fi
+
+  if [[ -n $current_repository ]]; then
+    discover_pillars "$current_repository"
+    if ((${#PILLAR_NAMES[@]})); then
+      rows+=("__group_active_pillars__"$'\t'">  Active Repository Pillars ($(basename "$(primary_repository "$current_repository" 2>/dev/null || printf '%s' "$current_repository")"))  · ${#PILLAR_NAMES[@]}")
+      for cp_idx in "${!PILLAR_NAMES[@]}"; do
+        ((cp_idx == ${#PILLAR_NAMES[@]} - 1)) && cp_conn='└─' || cp_conn='├─'
+        cp_state=$(changed_count "${PILLAR_PATHS[$cp_idx]}")
+        [[ $cp_state == 0 ]] && cp_state=clean || cp_state="$cp_state changed"
+        cp_live=$(live_count "${PILLAR_IDS[$cp_idx]}")
+        rows+=("curpillar:${PILLAR_NAMES[$cp_idx]}"$'\t'"   $cp_conn ${PILLAR_NAMES[$cp_idx]} · ${PILLAR_BRANCHES[$cp_idx]} · $cp_state · $cp_live live · $(short_path "${PILLAR_PATHS[$cp_idx]}")")
+      done
+    fi
+  fi
+
+  append_recent_sessions
   append_repository_group local-remote 'Local + remote repositories'
   append_repository_group local-only 'Local repositories'
   append_repository_group remote-only 'GitHub repositories'
@@ -615,14 +705,15 @@ while :; do
   selected=$(printf '%s\n' "${rows[@]}" | fzf \
     --delimiter=$'\t' --with-nth=2 --nth=2 --accept-nth=1 \
     --layout=reverse --no-border --info=inline-right --highlight-line \
-    --pointer='›' --prompt='Workspaces  ' --separator='─' --scrollbar='│' \
-    --header='Repositories · pillars, branches, and agent sets grouped as trees · type to filter · Esc closes' \
+    --pointer='>' --prompt='Workspaces  ' --separator='─' --scrollbar='│' \
+    --header='Pillars, Saved Sessions, and Repositories · type to filter · Esc closes' \
     --preview='workspaces preview {1}' --preview-window='down,58%,border-top,wrap' \
-    --preview-label=' Repository and worktree tree ' \
+    --preview-label=' Workspace Inspector ' \
     --color='bg:-1,bg+:#25313c,fg:#c9d1d9,fg+:#f0f6fc,hl:#79c0ff,hl+:#a5d6ff,prompt:#7ee787,pointer:#f2cc60,border:#30363d,separator:#30363d,scrollbar:#30363d,header:#8b949e') || exit 0
 
   case "$selected" in
     __group_* ) continue ;;
+    __saved_sessions__ ) run_panel_sessions browse "" || true; continue ;;
     __refresh_local__ ) agent-workspaces catalog refresh >/dev/null; continue ;;
     __refresh_github__ )
       if agent-workspaces catalog refresh --github >/dev/null; then continue; fi
@@ -638,6 +729,33 @@ while :; do
     __sessions__ ) exec tmux list-sessions ;;
     __provider_health__ ) exec agent-workspaces doctor ;;
     __current__ ) exec workspaces-open ;;
+    curpillar:* )
+      cp_name=${selected#curpillar:}
+      [[ -n $current_repository ]] && open_pillar_entry "$current_repository" "$cp_name"
+      ;;
+    session:* )
+      rest=${selected#session:}
+      IFS='|' read -r s_state s_prov s_sid s_dir <<<"$rest"
+      s_action=$(printf '%s\n' "Resume Session ID ($s_prov · $s_sid)" "Copy Session ID ($s_sid)" "Open session browser" "Back" |
+        gum choose --header="$s_prov · $s_sid") || continue
+      case "$s_action" in
+        "Resume Session ID"*)
+          t_repo=${s_dir:-$PWD}
+          p_args=()
+          if [[ $(basename "$(dirname "$t_repo")") == pillars ]]; then
+            p_args=(--pillar "$(basename "$t_repo")")
+            t_repo=$(primary_repository "$t_repo" 2>/dev/null || printf '%s' "$t_repo")
+          fi
+          exec workspaces-open "$t_repo" "${p_args[@]}" --yes --mode solo --providers "$s_prov" --resume-session "$s_sid"
+          ;;
+        "Copy Session ID"*)
+          run_panel_sessions copy "$s_sid" || true
+          ;;
+        "Open session browser")
+          run_panel_sessions browse "$s_dir" || true
+          ;;
+      esac
+      ;;
     pillar:* )
       pillar_name=${selected##*:}; repository_id=${selected#pillar:}; repository_id=${repository_id%:*}
       record=$(jq -c --arg id "$repository_id" '.repositories[] | select(.id==$id)' <<<"$catalog")

@@ -1,10 +1,50 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+script_dir=$(cd "$(dirname "$0")" && pwd)
+for extra_dir in "$HOME/.local/bin" "$HOME/.local/share/mise/shims" "$HOME/.cargo/bin" "/opt/homebrew/bin"; do
+  [[ -d $extra_dir && ":$PATH:" != *":$extra_dir:"* ]] && PATH="$PATH:$extra_dir"
+done
+export PATH
+
 pillar_name=''
 prepare_only=0
 no_attach=0
+explicit_mode=''
+with_orchestrator=0
+explicit_providers=''
+explicit_orchestrator_provider=''
+lead_model=''
+lead_effort=''
+explicit_profile=''
+resume_session_id=''
+continue_latest=0
+non_interactive=0
 positional=()
+
+usage() {
+  cat <<'EOF'
+Usage: workspaces-open [REPOSITORY] [SET_NAME] [OPTIONS]
+
+Options:
+  --pillar NAME                    Open sibling ../pillars/NAME worktree
+  --mode <solo|pair|grid>          Launch topology (1 pane, 2 panes, or 4-pane grid)
+  --with-orchestrator              Include orchestrator session in solo/pair mode
+  --providers <csv>                Worker providers (e.g. agy or agy,claude or agy,claude,grok)
+  --orchestrator-provider <id>     Override orchestrator provider
+  --model <model>                  Override model for lead worker
+  --effort <low|medium|high|xhigh|max>
+                                   Override reasoning effort for lead worker
+  --profile <pillar-writer|pillar-reader|trusted|safe|yolo>
+                                   Override permission profile for lead worker
+  --resume-session <session_id>    Launch lead worker resuming exact Session ID
+  --continue                       Launch lead worker continuing latest directory session
+  --yes, --non-interactive         Disable interactive setup prompts
+  --prepare-only                   Write manifest/worktrees without starting tmux sessions
+  --no-attach                      Create tmux sessions without attaching client
+  -h, --help                       Show this help text
+EOF
+}
 
 while (($#)); do
   case "$1" in
@@ -16,6 +56,74 @@ while (($#)); do
       pillar_name=${1#--pillar=}
       shift
       ;;
+    --mode)
+      explicit_mode=${2:?mode required (solo, pair, or grid)}
+      shift 2
+      ;;
+    --mode=*)
+      explicit_mode=${1#--mode=}
+      shift
+      ;;
+    --with-orchestrator)
+      with_orchestrator=1
+      shift
+      ;;
+    --providers)
+      explicit_providers=${2:?comma-separated providers required}
+      shift 2
+      ;;
+    --providers=*)
+      explicit_providers=${1#--providers=}
+      shift
+      ;;
+    --orchestrator-provider)
+      explicit_orchestrator_provider=${2:?orchestrator provider required}
+      shift 2
+      ;;
+    --orchestrator-provider=*)
+      explicit_orchestrator_provider=${1#--orchestrator-provider=}
+      shift
+      ;;
+    --model)
+      lead_model=${2:?model required}
+      shift 2
+      ;;
+    --model=*)
+      lead_model=${1#--model=}
+      shift
+      ;;
+    --effort)
+      lead_effort=${2:?effort required}
+      shift 2
+      ;;
+    --effort=*)
+      lead_effort=${1#--effort=}
+      shift
+      ;;
+    --profile)
+      explicit_profile=${2:?profile required}
+      shift 2
+      ;;
+    --profile=*)
+      explicit_profile=${1#--profile=}
+      shift
+      ;;
+    --resume-session)
+      resume_session_id=${2:?session id required}
+      shift 2
+      ;;
+    --resume-session=*)
+      resume_session_id=${1#--resume-session=}
+      shift
+      ;;
+    --continue)
+      continue_latest=1
+      shift
+      ;;
+    --yes|-y|--non-interactive)
+      non_interactive=1
+      shift
+      ;;
     --prepare-only)
       prepare_only=1
       shift
@@ -25,7 +133,7 @@ while (($#)); do
       shift
       ;;
     -h|--help)
-      printf 'Usage: workspaces-open [REPOSITORY] [SET_NAME] [--pillar NAME] [--prepare-only] [--no-attach]\n'
+      usage
       exit 0
       ;;
     --)
@@ -51,12 +159,32 @@ if [[ -n $pillar_name && -n $set_arg ]]; then
   exit 2
 fi
 
+if [[ -n $explicit_mode ]]; then
+  case "$explicit_mode" in
+    solo|pair|grid|resume) ;;
+    *)
+      printf 'Invalid --mode %s (expected solo, pair, or grid).\n' "$explicit_mode" >&2
+      exit 2
+      ;;
+  esac
+fi
+
+if [[ -n $explicit_profile ]]; then
+  case "$explicit_profile" in
+    pillar-writer|pillar-reader|trusted|safe|yolo) ;;
+    *)
+      printf 'Invalid --profile %s (expected pillar-writer, pillar-reader, trusted, safe, or yolo).\n' "$explicit_profile" >&2
+      exit 2
+      ;;
+  esac
+fi
+
 if [[ -z $repository ]]; then
   repository=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)
   if [[ -z $repository ]]; then
     mapfile -t repositories < <(find "$HOME/Developer" "$HOME/Work" "$HOME/Projects" "$HOME/Code" -maxdepth 4 -name .git \( -type d -o -type f \) -print 2>/dev/null | sed 's#/.git$##' | sort -u)
     ((${#repositories[@]})) || { printf 'No Git repositories found. Pass one explicitly: workspaces-open PATH [NAME]\n' >&2; exit 1; }
-    repository=$(printf '%s\n' "${repositories[@]}" | fzf --scheme=path --prompt='Repository  ') || exit 0
+    repository=$(printf '%s\n' "${repositories[@]}" | fzf --scheme=path --pointer='>' --prompt='Repository  ') || exit 0
   fi
 fi
 
@@ -67,25 +195,8 @@ config_home="${XDG_CONFIG_HOME:-$HOME/.config}/agent-workspaces"
 data_home="${XDG_DATA_HOME:-$HOME/.local/share}/agent-workspaces"
 now_iso=$(date --iso-8601=seconds 2>/dev/null || date -Iseconds)
 
-declare -A role_providers=()
-declare -A role_paths=()
-declare -A role_profiles=()
-roles=()
-while IFS=$'\t' read -r role provider; do
-  roles+=("$role")
-  role_providers["$role"]=$provider
-done < <(agent-workspaces provider-slots)
-((${#roles[@]})) || { printf 'No enabled provider is installed.\n' >&2; exit 1; }
-
-resolve_role_profile() {
-  local provider=$1 desired=$2 fallback=$3 manifest="$config_home/providers/$1.json"
-  if [[ -f $manifest ]] && jq -e --arg p "$desired" '.profiles | has($p)' "$manifest" >/dev/null 2>&1; then
-    printf '%s\n' "$desired"
-  else
-    printf '%s\n' "$fallback"
-  fi
-}
-
+pillar_path=''
+pillar_branch=''
 if [[ -n $pillar_name ]]; then
   [[ $pillar_name =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || { printf 'Invalid pillar name: %s\n' "$pillar_name" >&2; exit 2; }
   common_dir=$(git -C "$repository" rev-parse --git-common-dir)
@@ -104,15 +215,492 @@ if [[ -n $pillar_name ]]; then
   pillar_path=$(cd "$pillar_path" && pwd -P)
   pillar_branch=$(git -C "$pillar_path" branch --show-current 2>/dev/null || true)
   [[ -n $pillar_branch ]] || pillar_branch="pillar/$pillar_name"
-
   set_slug="pillar-$pillar_name"
-  repo_hash=$(printf '%s' "$repository" | shasum -a 256 | cut -c1-10)
-  repo_name=$(basename "$repository")
-  workspace_id="$repo_hash:$set_slug"
-  root="$data_home/$repo_name-$repo_hash/$set_slug"
-  mkdir -p "$root/.coordination" "$root/.orchestrator"
-  [[ ! -f $config_home/instructions/ORCHESTRATOR.md ]] || cp "$config_home/instructions/ORCHESTRATOR.md" "$root/.orchestrator/AGENTS.md"
+  target_dir="$pillar_path"
+else
+  set_name=${set_arg:-default}
+  set_slug=$(tr -cs '[:alnum:]_-' '-' <<<"$set_name" | sed 's/^-//;s/-$//')
+  target_dir="$repository"
+fi
 
+repo_hash=$(printf '%s' "$repository" | shasum -a 256 | cut -c1-10)
+repo_name=$(basename "$repository")
+workspace_id="$repo_hash:$set_slug"
+root="$data_home/$repo_name-$repo_hash/$set_slug"
+panel_session="aw-$repo_hash-$repo_name-$set_slug-panel"
+is_darwin_panel=0
+if [[ $(uname -s) == Darwin || ${AW_FORCE_PANEL:-0} == 1 ]]; then
+  is_darwin_panel=1
+fi
+
+provider_not_disabled() {
+  local p=$1
+  if [[ -f $config_home/config.json ]]; then
+    local en
+    en=$(jq -r --arg p "$p" 'if .provider_overrides[$p].enabled == false then "false" else "true" end' "$config_home/config.json" 2>/dev/null || printf 'true')
+    [[ $en == true ]] || return 1
+  fi
+  return 0
+}
+
+provider_executable_exists() {
+  local p=$1 manifest="$config_home/providers/$1.json" exe=$1
+  if [[ -f $manifest ]]; then
+    exe=$(jq -r '.executable // .id // empty' "$manifest" 2>/dev/null || printf '%s' "$p")
+    [[ -n $exe ]] || exe=$p
+  fi
+  command -v "$exe" >/dev/null 2>&1
+}
+
+discover_available_providers() {
+  local raw=() ordered=() p
+  while IFS= read -r p; do
+    [[ -n $p ]] && raw+=("$p")
+  done < <(agent-workspaces available-providers 2>/dev/null || true)
+
+  for p in agy claude codex grok; do
+    if provider_executable_exists "$p" && provider_not_disabled "$p"; then
+      raw+=("$p")
+    fi
+  done
+
+  declare -A present=()
+  for p in "${raw[@]}"; do present["$p"]=1; done
+
+  declare -A emitted=()
+  for p in agy claude codex grok "${raw[@]}"; do
+    if [[ -n ${present[$p]:-} && -z ${emitted[$p]:-} ]]; then
+      emitted["$p"]=1
+      ordered+=("$p")
+    fi
+  done
+  ((${#ordered[@]} == 0)) || printf '%s\n' "${ordered[@]}"
+}
+
+ui_choose() {
+  local header=$1; shift
+  if command -v gum >/dev/null 2>&1; then
+    printf '%s\n' "$@" | gum choose --header="$header"
+  else
+    printf '%s\n' "$@" | fzf --layout=reverse --no-border --info=inline-right --pointer='>' --prompt='Select  ' --header="$header"
+  fi
+}
+
+run_panel_sessions_helper() {
+  local helper="$script_dir/panel-sessions"
+  if [[ -x $helper ]]; then
+    "$helper" "$@"
+  elif [[ -f $helper ]]; then
+    bash "$helper" "$@"
+  elif command -v panel-sessions >/dev/null 2>&1; then
+    panel-sessions "$@"
+  else
+    return 1
+  fi
+}
+
+discover_provider_sid() {
+  local prov=$1 dir=$2 sid=''
+  sid=$(agent-workspaces discover-session "$prov" "$dir" 2>/dev/null || true)
+  if [[ -z $sid ]]; then
+    sid=$(run_panel_sessions_helper discover-one "$prov" "$dir" 2>/dev/null || true)
+  fi
+  [[ -n $sid ]] && printf '%s\n' "$sid" || true
+}
+
+attach_or_switch() {
+  local target_sess=$1
+  ((no_attach == 1)) && exit 0
+  if [[ -n ${TMUX:-} ]]; then
+    tmux switch-client -t "$target_sess"
+    exit 0
+  else
+    exec tmux attach-session -t "$target_sess"
+  fi
+}
+
+reconfigure_live=0
+if ((prepare_only == 0 && non_interactive == 0)) && [[ -t 0 && -t 1 ]] && \
+   [[ -z $explicit_mode && -z $explicit_providers && -z $resume_session_id && $continue_latest -eq 0 ]]; then
+
+  live_exists=0
+  if ((is_darwin_panel == 1)) && tmux has-session -t "=$panel_session" 2>/dev/null; then
+    live_exists=1
+  elif tmux list-sessions -F '#{@aw_workspace_id}' 2>/dev/null | grep -Fqx "$workspace_id"; then
+    live_exists=1
+  fi
+
+  if ((live_exists == 1)); then
+    live_action=$(ui_choose "Workspace active: $repo_name / $set_slug" \
+      "Attach to live workspace session" \
+      "Reconfigure / launch new role or resume session ID" \
+      "Cancel") || exit 0
+    case "$live_action" in
+      "Attach to live workspace session")
+        if ((is_darwin_panel == 1)) && tmux has-session -t "=$panel_session" 2>/dev/null; then
+          theme_bin="$script_dir/panel-theme"
+          if [[ -x $theme_bin ]]; then
+            "$theme_bin" install-binding || true
+            "$theme_bin" apply-saved "$panel_session" || true
+          fi
+          run_panel_sessions_helper install-binding || true
+          attach_or_switch "$panel_session"
+        fi
+        existing_inner=$(tmux list-sessions -F $'#{session_name}\t#{@aw_workspace_id}' 2>/dev/null | awk -F '\t' -v id="$workspace_id" '$2==id {print $1; exit}')
+        [[ -n $existing_inner ]] && attach_or_switch "$existing_inner"
+        ;;
+      "Reconfigure / launch new role or resume session ID")
+        reconfigure_live=1
+        ;;
+      *)
+        exit 0
+        ;;
+    esac
+  fi
+
+  mapfile -t wizard_providers < <(discover_available_providers)
+  ((${#wizard_providers[@]})) || { printf 'No enabled provider CLI is installed on PATH.\n' >&2; exit 1; }
+
+  mode_choice=$(ui_choose "Launch mode for $repo_name / $set_slug" \
+    "solo   - Single agent session (1 pane, recommended for focused pillar work)" \
+    "pair   - Lead + Reviewer (2 panes side-by-side)" \
+    "grid   - Full multi-agent grid (Lead + Reviewer + Verifier + Orchestrator, 4 panes)" \
+    "resume - Resume a saved Session ID in this directory") || exit 0
+  wizard_mode=${mode_choice%% *}
+
+  if [[ $wizard_mode == resume ]]; then
+    explicit_mode=solo
+    saved_lines=()
+    if raw_saved=$(agent-workspaces sessions-list "$target_dir" 2>/dev/null) && [[ -n $raw_saved ]]; then
+      while IFS=$'\t' read -r s_prov s_sid s_upd _ s_title; do
+        [[ -n $s_prov && -n $s_sid ]] || continue
+        saved_lines+=("$(printf '[%-6s]  %-36s  %-20s  %s' "$s_prov" "$s_sid" "${s_upd:0:19}" "${s_title:0:44}")"$'\t'"$s_prov"$'\t'"$s_sid")
+      done <<<"$raw_saved"
+    else
+      while IFS=$'\t' read -r s_state s_prov s_sid s_upd _ s_title _; do
+        [[ -n $s_prov && -n $s_sid && $s_sid != "(pending)" ]] || continue
+        saved_lines+=("$(printf '[%-6s]  %-36s  %-20s  %s' "$s_prov" "$s_sid" "${s_upd:0:19}" "${s_title:0:44}")"$'\t'"$s_prov"$'\t'"$s_sid")
+      done < <(run_panel_sessions_helper list "$target_dir" --limit 30 2>/dev/null || true)
+      if ((${#saved_lines[@]} == 0)); then
+        for p in "${wizard_providers[@]}"; do
+          d_sid=$(discover_provider_sid "$p" "$target_dir" || true)
+          [[ -n $d_sid ]] && saved_lines+=("$(printf '[%-6s]  %-36s  discovered' "$p" "$d_sid")"$'\t'"$p"$'\t'"$d_sid")
+        done
+      fi
+    fi
+    saved_lines+=("[continue]  Continue most recent session for a provider"$'\t'"__continue__"$'\t'"")
+    saved_lines+=("[manual]    Enter a Session ID manually"$'\t'"__manual__"$'\t'"")
+
+    picked_saved=$(printf '%s\n' "${saved_lines[@]}" | fzf \
+      --delimiter=$'\t' --with-nth=1 \
+      --layout=reverse --no-border --info=inline-right --highlight-line \
+      --pointer='>' --prompt='Resume  ' --separator='─' --scrollbar='│' \
+      --header="Choose a saved Session ID in $target_dir") || exit 0
+    IFS=$'\t' read -r _ r_prov r_sid <<<"$picked_saved"
+    if [[ $r_prov == __continue__ ]]; then
+      chosen_p=$(ui_choose "Provider to continue in $set_slug" "${wizard_providers[@]}") || exit 0
+      explicit_providers=$chosen_p
+      continue_latest=1
+    elif [[ $r_prov == __manual__ ]]; then
+      chosen_p=$(ui_choose "Provider for Session ID" "${wizard_providers[@]}") || exit 0
+      if command -v gum >/dev/null 2>&1; then
+        manual_sid=$(gum input --header="Session ID for $chosen_p" --placeholder="session-id") || exit 0
+      else
+        printf 'Session ID for %s: ' "$chosen_p" >&2
+        IFS= read -r manual_sid || exit 0
+      fi
+      [[ -n $manual_sid ]] || exit 0
+      explicit_providers=$chosen_p
+      resume_session_id=$manual_sid
+    else
+      explicit_providers=$r_prov
+      resume_session_id=$r_sid
+    fi
+  else
+    explicit_mode=$wizard_mode
+    lead_p=$(ui_choose "Lead provider ($set_slug)" "${wizard_providers[@]}") || exit 0
+    if [[ $explicit_mode == solo ]]; then
+      explicit_providers=$lead_p
+    elif [[ $explicit_mode == pair ]]; then
+      rev_candidates=()
+      for p in "${wizard_providers[@]}"; do [[ $p != "$lead_p" ]] && rev_candidates+=("$p"); done
+      rev_candidates+=("$lead_p")
+      rev_p=$(ui_choose "Reviewer provider ($set_slug)" "${rev_candidates[@]}") || exit 0
+      explicit_providers="$lead_p,$rev_p"
+    else
+      p2=${wizard_providers[1]:-$lead_p}
+      p3=${wizard_providers[2]:-$lead_p}
+      [[ $p2 == "$lead_p" && ${#wizard_providers[@]} -gt 1 ]] && p2=${wizard_providers[0]}
+      def_orch=$(jq -r '.orchestrator_provider // empty' "$config_home/config.json" 2>/dev/null || true)
+      [[ -n $def_orch ]] && printf '%s\n' "${wizard_providers[@]}" | grep -Fqx "$def_orch" || def_orch=$lead_p
+      slot_plan=$(ui_choose "Grid slot assignment (Lead: $lead_p)" \
+        "Auto-assign slots ($lead_p, $p2, $p3 · orchestrator: $def_orch)" \
+        "Customize Reviewer, Verifier, and Orchestrator providers") || exit 0
+      if [[ $slot_plan == Customize* ]]; then
+        rev_p=$(ui_choose "Reviewer provider" "${wizard_providers[@]}") || exit 0
+        ver_p=$(ui_choose "Verifier provider" "${wizard_providers[@]}") || exit 0
+        orch_p=$(ui_choose "Orchestrator provider" "${wizard_providers[@]}") || exit 0
+        explicit_providers="$lead_p,$rev_p,$ver_p"
+        explicit_orchestrator_provider=$orch_p
+      else
+        explicit_providers="$lead_p,$p2,$p3"
+        explicit_orchestrator_provider=$def_orch
+      fi
+    fi
+  fi
+
+  if [[ -z $explicit_profile ]]; then
+    if [[ -n $pillar_name ]]; then
+      prof_choice=$(ui_choose "Permission profile for Lead ($set_slug)" \
+        "pillar-writer - Scoped read/write inside pillar worktree (recommended)" \
+        "trusted       - Auto-accept workspace edits" \
+        "safe          - Plan / interactive approval mode" \
+        "pillar-reader - Read-only review mode" \
+        "yolo          - Bypass permissions and sandbox") || exit 0
+    else
+      prof_choice=$(ui_choose "Permission profile for Lead ($set_slug)" \
+        "trusted       - Auto-accept workspace edits (recommended)" \
+        "safe          - Plan / interactive approval mode" \
+        "pillar-writer - Scoped worktree write mode" \
+        "pillar-reader - Read-only review mode" \
+        "yolo          - Bypass permissions and sandbox") || exit 0
+    fi
+    explicit_profile=${prof_choice%% *}
+  fi
+fi
+
+# Determine effective launch_mode and worker count
+launch_mode=''
+if [[ $explicit_mode == resume ]]; then
+  launch_mode=solo
+  [[ -n $resume_session_id ]] || continue_latest=1
+elif [[ -n $explicit_mode ]]; then
+  launch_mode=$explicit_mode
+elif [[ -n $resume_session_id || $continue_latest -eq 1 ]]; then
+  launch_mode=solo
+elif [[ -n $explicit_providers ]]; then
+  IFS=',' read -r -a _prov_check <<<"$explicit_providers"
+  if ((${#_prov_check[@]} == 1)); then
+    launch_mode=solo
+  elif ((${#_prov_check[@]} == 2)); then
+    launch_mode=pair
+  else
+    launch_mode=grid
+  fi
+else
+  launch_mode=grid
+fi
+
+spawn_orchestrator=0
+case "$launch_mode" in
+  grid) spawn_orchestrator=1 ;;
+  pair|solo) spawn_orchestrator=$with_orchestrator ;;
+esac
+
+declare -A role_providers=()
+declare -A role_paths=()
+declare -A role_profiles=()
+declare -A role_assignments=()
+declare -A role_branches=()
+roles=()
+
+assign_slots_from_list() {
+  local target_count=$1; shift
+  local pool=("$@")
+  ((${#pool[@]})) || { printf 'No enabled provider is installed.\n' >&2; exit 1; }
+  declare -A counts=()
+  local idx prov slot
+  for ((idx=0; idx<target_count; idx++)); do
+    prov=${pool[$((idx % ${#pool[@]}))]}
+    counts["$prov"]=$(( ${counts[$prov]:-0} + 1 ))
+    if (( ${counts[$prov]} == 1 )); then
+      slot=$prov
+    else
+      slot="$prov-${counts[$prov]}"
+    fi
+    roles+=("$slot")
+    role_providers["$slot"]=$prov
+  done
+}
+
+if [[ -n $explicit_providers ]]; then
+  IFS=',' read -r -a parsed_providers <<<"$explicit_providers"
+  clean_providers=()
+  for p in "${parsed_providers[@]}"; do
+    p=${p//[[:space:]]/}
+    [[ -n $p ]] || continue
+    if ! provider_executable_exists "$p"; then
+      printf 'Provider CLI is not installed on PATH: %s\n' "$p" >&2
+      exit 1
+    fi
+    clean_providers+=("$p")
+  done
+  ((${#clean_providers[@]})) || { printf '--providers requires at least one valid provider.\n' >&2; exit 2; }
+  case "$launch_mode" in
+    solo) assign_slots_from_list 1 "${clean_providers[@]}" ;;
+    pair) assign_slots_from_list 2 "${clean_providers[@]}" ;;
+    grid) assign_slots_from_list 3 "${clean_providers[@]}" ;;
+  esac
+elif [[ -n $explicit_mode || -n $resume_session_id || $continue_latest -eq 1 ]]; then
+  mapfile -t avail_pool < <(discover_available_providers)
+  if ((${#avail_pool[@]} == 0)); then
+    while IFS=$'\t' read -r _ p; do
+      [[ -n $p ]] && avail_pool+=("$p")
+    done < <(agent-workspaces provider-slots 2>/dev/null || true)
+  fi
+  case "$launch_mode" in
+    solo) assign_slots_from_list 1 "${avail_pool[@]}" ;;
+    pair) assign_slots_from_list 2 "${avail_pool[@]}" ;;
+    grid) assign_slots_from_list 3 "${avail_pool[@]}" ;;
+  esac
+else
+  while IFS=$'\t' read -r role provider; do
+    [[ -n $role && -n $provider ]] || continue
+    roles+=("$role")
+    role_providers["$role"]=$provider
+  done < <(agent-workspaces provider-slots 2>/dev/null || true)
+  if ((${#roles[@]} == 0)); then
+    mapfile -t avail_pool < <(discover_available_providers)
+    assign_slots_from_list 3 "${avail_pool[@]}"
+  fi
+fi
+
+((${#roles[@]})) || { printf 'No enabled provider is installed.\n' >&2; exit 1; }
+
+resolve_role_profile() {
+  local provider=$1 desired=$2 fallback=$3 manifest="$config_home/providers/$1.json"
+  if [[ $provider == agy && ! -f $manifest ]]; then
+    printf '%s\n' "$desired"
+    return 0
+  fi
+  if [[ -f $manifest ]] && jq -e --arg p "$desired" '.profiles | has($p)' "$manifest" >/dev/null 2>&1; then
+    printf '%s\n' "$desired"
+  else
+    printf '%s\n' "$fallback"
+  fi
+}
+
+resolve_effective_model() {
+  local provider=$1 role=$2 override=${3:-}
+  [[ -z $override ]] || { printf '%s\n' "$override"; return 0; }
+  local model=''
+  if [[ -f $config_home/config.json ]]; then
+    model=$(jq -r --arg p "$provider" --arg r "$role" '
+      if $r == "orchestrator" and $p == (.orchestrator_provider // "")
+      then (.orchestrator_model // .model_policy[$p].model // empty)
+      else (.model_policy[$p].model // empty) end' "$config_home/config.json" 2>/dev/null || true)
+  fi
+  if [[ -z $model && -f $config_home/providers/$provider.json ]]; then
+    model=$(jq -r '(.models[0].id // empty)' "$config_home/providers/$provider.json" 2>/dev/null || true)
+  fi
+  [[ -z $model && $provider == agy ]] && model="claude-sonnet-5-5-high"
+  printf '%s\n' "$model"
+}
+
+resolve_effective_effort() {
+  local provider=$1 override=${2:-}
+  [[ -z $override ]] || { printf '%s\n' "$override"; return 0; }
+  local effort=''
+  if [[ -f $config_home/config.json ]]; then
+    effort=$(jq -r --arg p "$provider" '.model_policy[$p].effort // empty' "$config_home/config.json" 2>/dev/null || true)
+  fi
+  [[ -z $effort && $provider == agy ]] && effort="high"
+  printf '%s\n' "$effort"
+}
+
+apply_effort_override() {
+  local provider=$1 cmd_str=$2 effort=$3
+  [[ -n $effort && $effort != default ]] || { printf '%s\n' "$cmd_str"; return 0; }
+  python3 - "$provider" "$cmd_str" "$effort" <<'PY'
+import shlex
+import sys
+
+provider, cmd_str, effort = sys.argv[1], sys.argv[2], sys.argv[3]
+tokens = shlex.split(cmd_str)
+cleaned = []
+i = 0
+while i < len(tokens):
+    tok = tokens[i]
+    if provider in ("agy", "claude"):
+        if tok == "--effort" and i + 1 < len(tokens):
+            i += 2
+            continue
+        if tok.startswith("--effort="):
+            i += 1
+            continue
+    elif provider == "grok":
+        if tok == "--reasoning-effort" and i + 1 < len(tokens):
+            i += 2
+            continue
+        if tok.startswith("--reasoning-effort="):
+            i += 1
+            continue
+    elif provider == "codex":
+        if tok in ("-c", "--config") and i + 1 < len(tokens) and tokens[i + 1].startswith("model_reasoning_effort="):
+            i += 2
+            continue
+        if tok.startswith("-cmodel_reasoning_effort=") or tok.startswith("--config=model_reasoning_effort="):
+            i += 1
+            continue
+    cleaned.append(tok)
+    i += 1
+
+if provider in ("agy", "claude"):
+    cleaned.extend(["--effort", effort])
+elif provider == "grok":
+    cleaned.extend(["--reasoning-effort", effort])
+elif provider == "codex":
+    cleaned.extend(["-c", f'model_reasoning_effort="{effort}"'])
+
+print(" ".join(shlex.quote(t) for t in cleaned))
+PY
+}
+
+build_agent_command() {
+  local provider=$1 mode=$2 profile=$3 sid=${4:-} model_ov=${5:-} effort_ov=${6:-} role=${7:-$1} wid=${8:-}
+  local manifest="$config_home/providers/$provider.json" cmd=''
+  if [[ -f $manifest ]]; then
+    cmd=$(agent-workspaces provider-command "$provider" "$mode" "$profile" "$sid" "$model_ov" "$role" "$wid")
+  elif [[ $provider == agy ]]; then
+    local eff_model=${model_ov:-claude-sonnet-5-5-high}
+    local eff_effort=${effort_ov:-high}
+    local args=(agy)
+    if [[ $mode == resume && -n $sid ]]; then
+      args+=(--resume "$sid")
+    elif [[ $mode == resume ]]; then
+      args+=(--continue)
+    fi
+    args+=(--model "$eff_model")
+    case "$profile" in
+      safe|pillar-reader) args+=(--mode plan --sandbox) ;;
+      yolo) args+=(--dangerously-skip-permissions) ;;
+      *) args+=(--mode accept-edits) ;;
+    esac
+    [[ -n $eff_effort && $eff_effort != default ]] && args+=(--effort "$eff_effort")
+    local quoted=() a
+    for a in "${args[@]}"; do quoted+=("$(printf '%q' "$a")"); done
+    cmd="${quoted[*]}"
+  else
+    cmd=$(agent-workspaces provider-command "$provider" "$mode" "$profile" "$sid" "$model_ov" "$role" "$wid")
+  fi
+  if [[ -n $effort_ov ]]; then
+    cmd=$(apply_effort_override "$provider" "$cmd" "$effort_ov")
+  fi
+  printf '%s\n' "$cmd"
+}
+
+format_pane_label() {
+  local assign=${1:-LEAD} provider=${2:-agent} profile=${3:-trusted} branch=${4:-} sid=${5:-}
+  local label="${assign^^} · $provider [$profile]"
+  [[ -n $branch ]] && label+=" · $branch"
+  [[ -n $sid ]] && label+=" · sid:${sid:0:12}"
+  printf '%s' "$label"
+}
+
+mkdir -p "$root/.coordination" "$root/.orchestrator"
+[[ ! -f $config_home/instructions/ORCHESTRATOR.md ]] || cp "$config_home/instructions/ORCHESTRATOR.md" "$root/.orchestrator/AGENTS.md"
+
+if [[ -n $pillar_name ]]; then
   providers_json=$(printf '%s\n' "${roles[@]}" | jq -Rsc 'split("\n")|map(select(length>0))')
   agents_json='[]'
   for ((idx=0; idx<${#roles[@]}; idx++)); do
@@ -120,7 +708,13 @@ if [[ -n $pillar_name ]]; then
     provider=${role_providers[$role]}
     if ((idx == 0)); then
       assignment_role=lead
-      resolved_profile=$(resolve_role_profile "$provider" pillar-writer trusted)
+      if [[ -n $explicit_profile ]]; then
+        fallback_prof=trusted
+        [[ $explicit_profile == pillar-reader || $explicit_profile == safe ]] && fallback_prof=safe
+        resolved_profile=$(resolve_role_profile "$provider" "$explicit_profile" "$fallback_prof")
+      else
+        resolved_profile=$(resolve_role_profile "$provider" pillar-writer trusted)
+      fi
     elif ((idx == 1)); then
       assignment_role=reviewer
       resolved_profile=$(resolve_role_profile "$provider" pillar-reader safe)
@@ -130,6 +724,8 @@ if [[ -n $pillar_name ]]; then
     fi
     role_paths["$role"]=$pillar_path
     role_profiles["$role"]=$resolved_profile
+    role_assignments["$role"]=$assignment_role
+    role_branches["$role"]=$pillar_branch
     agents_json=$(jq \
       --arg role "$role" \
       --arg provider "$provider" \
@@ -167,6 +763,7 @@ if [[ -n $pillar_name ]]; then
     --arg id "$workspace_id" \
     --arg repository "$repository" \
     --arg set "$set_slug" \
+    --arg panel_mode "$launch_mode" \
     --arg pillar "$pillar_name" \
     --arg pillar_path "$pillar_path" \
     --arg pillar_branch "$pillar_branch" \
@@ -180,172 +777,377 @@ if [[ -n $pillar_name ]]; then
     --argjson python_env "$python_env" \
     --argjson providers "$providers_json" \
     --argjson agents "$agents_json" \
-    '{schema_version:2,workspace_id:$id,repository:$repository,set:$set,layout_mode:"pillar",pillar:$pillar,pillar_path:$pillar_path,pillar_branch:$pillar_branch,seam:$seam,allowed_paths:$allowed_paths,mcp_servers:$mcp_servers,python_env:$python_env,lead:$lead,profile:$profile,layout:"tmux",providers:$providers,agents:$agents,created_at:$created_at,updated_at:$updated_at}' \
+    '{schema_version:2,workspace_id:$id,repository:$repository,set:$set,layout_mode:"pillar",panel_mode:$panel_mode,pillar:$pillar,pillar_path:$pillar_path,pillar_branch:$pillar_branch,seam:$seam,allowed_paths:$allowed_paths,mcp_servers:$mcp_servers,python_env:$python_env,lead:$lead,profile:$profile,layout:"tmux",providers:$providers,agents:$agents,created_at:$created_at,updated_at:$updated_at}' \
     >"$root/workspace.json"
 else
-  set_name=${set_arg:-default}
-  set_slug=$(tr -cs '[:alnum:]_-' '-' <<<"$set_name" | sed 's/^-//;s/-$//')
-  repo_hash=$(printf '%s' "$repository" | shasum -a 256 | cut -c1-10)
-  repo_name=$(basename "$repository")
-  workspace_id="$repo_hash:$set_slug"
-  root="$data_home/$repo_name-$repo_hash/$set_slug"
-  mkdir -p "$root/.coordination" "$root/.orchestrator"
-  [[ ! -f $config_home/instructions/ORCHESTRATOR.md ]] || cp "$config_home/instructions/ORCHESTRATOR.md" "$root/.orchestrator/AGENTS.md"
   if [[ -f $repository/.git ]]; then
-    # When started inside a linked worktree, use that checkout's current commit
-    # as the base for this independent collaboration set.
     base=HEAD
     branch_prefix="agents/$set_slug/$repo_hash"
   else
     branch_prefix="agents/$set_slug"
     base=$(git -C "$repository" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || printf 'HEAD')
   fi
-  for role in "${roles[@]}"; do
-    path="$root/$role"; branch="$branch_prefix/$role"
-    if [[ ! -d $path ]]; then
-      git -C "$repository" show-ref --verify --quiet "refs/heads/$branch" && git -C "$repository" worktree add "$path" "$branch" || git -C "$repository" worktree add -b "$branch" "$path" "$base"
+  for ((idx=0; idx<${#roles[@]}; idx++)); do
+    role=${roles[$idx]}
+    provider=${role_providers[$role]}
+    if ((idx == 0)); then
+      assignment_role=lead
+      if [[ -n $explicit_profile ]]; then
+        fallback_prof=trusted
+        [[ $explicit_profile == pillar-reader || $explicit_profile == safe ]] && fallback_prof=safe
+        resolved_profile=$(resolve_role_profile "$provider" "$explicit_profile" "$fallback_prof")
+      else
+        resolved_profile=trusted
+      fi
+    elif ((idx == 1)); then
+      assignment_role=reviewer
+      resolved_profile=trusted
+    else
+      assignment_role=verifier
+      resolved_profile=trusted
+    fi
+
+    if [[ $launch_mode == solo ]]; then
+      path=$repository
+      branch=$(git -C "$repository" branch --show-current 2>/dev/null || true)
+      [[ -n $branch ]] || branch=detached
+    else
+      path="$root/$role"
+      branch="$branch_prefix/$role"
+      if [[ ! -d $path ]]; then
+        git -C "$repository" show-ref --verify --quiet "refs/heads/$branch" && git -C "$repository" worktree add "$path" "$branch" || git -C "$repository" worktree add -b "$branch" "$path" "$base"
+      fi
     fi
     role_paths["$role"]=$path
-    role_profiles["$role"]=trusted
+    role_profiles["$role"]=$resolved_profile
+    role_assignments["$role"]=$assignment_role
+    role_branches["$role"]=$branch
   done
   providers_json=$(printf '%s\n' "${roles[@]}" | jq -Rsc 'split("\n")|map(select(length>0))')
   agents_json='[]'
   for role in "${roles[@]}"; do
-    agents_json=$(jq --arg role "$role" --arg provider "${role_providers[$role]}" '.+[{role:$role,provider:$provider}]' <<<"$agents_json")
+    agents_json=$(jq \
+      --arg role "$role" \
+      --arg provider "${role_providers[$role]}" \
+      --arg assignment_role "${role_assignments[$role]}" \
+      --arg worktree "${role_paths[$role]}" \
+      --arg branch "${role_branches[$role]}" \
+      --arg profile "${role_profiles[$role]}" \
+      '.+[{role:$role,provider:$provider,assignment_role:$assignment_role,worktree:$worktree,branch:$branch,profile:$profile}]' \
+      <<<"$agents_json")
   done
+  lead_role=${roles[0]}
+  lead_profile=${role_profiles[$lead_role]}
   jq -n \
     --arg id "$workspace_id" \
     --arg repository "$repository" \
     --arg set "$set_slug" \
+    --arg panel_mode "$launch_mode" \
+    --arg lead "$lead_role" \
+    --arg profile "$lead_profile" \
     --arg at "$now_iso" \
     --argjson providers "$providers_json" \
     --argjson agents "$agents_json" \
-    '{schema_version:2,workspace_id:$id,repository:$repository,set:$set,profile:"trusted",layout:"tmux",providers:$providers,agents:$agents,created_at:$at,updated_at:$at}' \
+    '{schema_version:2,workspace_id:$id,repository:$repository,set:$set,panel_mode:$panel_mode,lead:$lead,profile:$profile,layout:"tmux",providers:$providers,agents:$agents,created_at:$at,updated_at:$at}' \
     >"$root/workspace.json"
 fi
 
 if ((prepare_only == 1)); then
-  printf 'Workspace: %s\nRoot: %s\n' "$workspace_id" "$root"
+  printf 'Workspace: %s\nRoot: %s\nMode: %s\n' "$workspace_id" "$root" "$launch_mode"
   printf 'Worktrees:\n'
   for role in "${roles[@]}"; do
     printf '  %-12s %-14s %s\n' "$role" "${role_profiles[$role]}" "${role_paths[$role]}"
   done
-  printf 'Orchestrator: %s\n' "$root/.orchestrator"
+  if ((spawn_orchestrator == 1)); then
+    printf 'Orchestrator: %s\n' "$root/.orchestrator"
+  fi
   exit 0
 fi
 
-for role in "${roles[@]}"; do
+if ((reconfigure_live == 1)); then
+  while IFS=$'\t' read -r old_sess old_wid; do
+    [[ $old_wid == "$workspace_id" ]] || continue
+    tmux kill-session -t "=$old_sess" 2>/dev/null || true
+  done < <(tmux list-sessions -F $'#{session_name}\t#{@aw_workspace_id}' 2>/dev/null || true)
+fi
+
+declare -A session_initial_sids=()
+for ((idx=0; idx<${#roles[@]}; idx++)); do
+  role=${roles[$idx]}
   session="aw-$repo_hash-$repo_name-$set_slug-$role"
   path=${role_paths[$role]}
   role_profile=${role_profiles[$role]}
-  if ! tmux has-session -t "$session" 2>/dev/null; then
-    provider=${role_providers[$role]}
-    if [[ -f $root/.coordination/agents.json ]] && jq -e --arg role "$role" 'any(.requests[]; .slot==$role and (.phase=="ready" or .phase=="launching" or .phase=="awaiting_ack"))' "$root/.coordination/agents.json" >/dev/null; then continue; fi
-    provider=$(agent-workspaces role-provider "$provider" "$role" "$workspace_id")
-    command=$(agent-workspaces provider-command "$provider" fresh "$role_profile" '' '' "$role" "$workspace_id")
-    env_prefix="AW_WORKSPACE_ID=$(printf %q "$workspace_id")"
+  assign_upper=${role_assignments[$role]^^}
+  role_branch=${role_branches[$role]}
+  provider=${role_providers[$role]}
+  provider=$(agent-workspaces role-provider "$provider" "$role" "$workspace_id" 2>/dev/null || printf '%s' "$provider")
+
+  if ((idx == 0)) && [[ -n $resume_session_id ]] && tmux has-session -t "=$session" 2>/dev/null; then
+    cur_sid=$(tmux show-option -qv -t "$session" @aw_provider_session_id 2>/dev/null || true)
+    if [[ $cur_sid != "$resume_session_id" ]]; then
+      tmux kill-session -t "=$session" 2>/dev/null || true
+      tmux kill-session -t "=$panel_session" 2>/dev/null || true
+    fi
+  fi
+
+  if ! tmux has-session -t "=$session" 2>/dev/null; then
+    if [[ -f $root/.coordination/agents.json ]] && jq -e --arg role "$role" 'any(.requests[]; .slot==$role and (.phase=="ready" or .phase=="launching" or .phase=="awaiting_ack"))' "$root/.coordination/agents.json" >/dev/null 2>&1; then
+      continue
+    fi
+    model_arg=''
+    effort_arg=''
+    cmd_mode=fresh
+    initial_sid=''
+    if ((idx == 0)); then
+      model_arg=$lead_model
+      effort_arg=$lead_effort
+      if [[ -n $resume_session_id ]]; then
+        cmd_mode=resume
+        initial_sid=$resume_session_id
+      elif ((continue_latest == 1)); then
+        cmd_mode=resume
+        initial_sid=$(discover_provider_sid "$provider" "$path" || true)
+      fi
+    fi
+
+    if [[ $cmd_mode == resume && $continue_latest -eq 1 && -z $resume_session_id ]]; then
+      resume_cmd=$(build_agent_command "$provider" resume "$role_profile" "$initial_sid" "$model_arg" "$effort_arg" "$role" "$workspace_id")
+      fresh_cmd=$(build_agent_command "$provider" fresh "$role_profile" '' "$model_arg" "$effort_arg" "$role" "$workspace_id")
+      command=$(agent-workspaces resume-command "$resume_cmd" "$fresh_cmd")
+    else
+      command=$(build_agent_command "$provider" "$cmd_mode" "$role_profile" "$initial_sid" "$model_arg" "$effort_arg" "$role" "$workspace_id")
+    fi
+
+    env_prefix="AW_WORKSPACE_ID=$(printf %q "$workspace_id") AW_COORDINATION_DIR=$(printf %q "$root/.coordination")"
     if [[ -n $pillar_name ]]; then
       env_prefix+=" AW_PILLAR=$(printf %q "$pillar_name")"
       py_env_val=$(jq -r '.python_env // empty' "$root/workspace.json" 2>/dev/null || true)
       [[ -z $py_env_val ]] || env_prefix+=" AW_PYTHON_ENV=$(printf %q "$py_env_val")"
     fi
-    tmux new-session -d -s "$session" -c "$path" bash -lc "$env_prefix $command; exec bash"
+
+    shell_bin=${SHELL:-/bin/zsh}
+    wrapped_cmd="$env_prefix $command; agent-workspaces remember-session $(printf %q "$session") $(printf %q "$provider") $(printf %q "$path") >/dev/null 2>&1 || true; exec $(printf %q "$shell_bin")"
+    tmux new-session -d -s "$session" -c "$path" bash -lc "$wrapped_cmd"
+
+    resolved_model=$(resolve_effective_model "$provider" "$role" "$model_arg")
+    resolved_effort=$(resolve_effective_effort "$provider" "$effort_arg")
+
+    tmux set-option -q -t "$session" status off
     tmux set-option -q -t "$session" @aw_workspace_id "$workspace_id"
     tmux set-option -q -t "$session" @aw_role "$role"
+    tmux set-option -q -t "$session" @aw_assignment_role "$assign_upper"
     tmux set-option -q -t "$session" @aw_provider "$provider"
     tmux set-option -q -t "$session" @aw_profile "$role_profile"
+    tmux set-option -q -t "$session" @aw_model "$resolved_model"
+    tmux set-option -q -t "$session" @aw_effort "$resolved_effort"
+    tmux set-option -q -t "$session" @aw_branch "$role_branch"
+    tmux set-option -q -t "$session" @aw_workdir "$path"
     tmux set-option -q -t "$session" @aw_repository "$repository"
     tmux set-option -q -t "$session" @aw_set "$set_slug"
+    tmux set-option -q -t "$session" @aw_launch_mode "$launch_mode"
     if [[ -n $pillar_name ]]; then
       tmux set-option -q -t "$session" @aw_layout_mode pillar
       tmux set-option -q -t "$session" @aw_pillar "$pillar_name"
     fi
+    if [[ -n $initial_sid ]]; then
+      tmux set-option -q -t "$session" @aw_provider_session_id "$initial_sid"
+      session_initial_sids["$session"]=$initial_sid
+    elif [[ ${AW_NO_BG_POLL:-0} != 1 ]]; then
+      (
+        sleep 4
+        agent-workspaces remember-session "$session" "$provider" "$path" >/dev/null 2>&1 || true
+        run_panel_sessions_helper refresh "$panel_session" >/dev/null 2>&1 || true
+      ) </dev/null >/dev/null 2>&1 &
+      disown 2>/dev/null || true
+    fi
+  else
+    tmux set-option -q -t "$session" status off
+    existing_sid=$(tmux show-option -qv -t "$session" @aw_provider_session_id 2>/dev/null || true)
+    [[ -z $existing_sid ]] || session_initial_sids["$session"]=$existing_sid
   fi
 done
 
-orchestrator_provider=$(jq -r '.orchestrator_provider // "codex"' "$config_home/config.json")
-agent-workspaces available-providers | grep -qx "$orchestrator_provider" || orchestrator_provider=${role_providers[${roles[0]}]}
-session="aw-$repo_hash-$repo_name-$set_slug-orchestrator"
-if ! tmux has-session -t "$session" 2>/dev/null; then
-  if [[ -f $root/.coordination/agents.json ]] && jq -e 'any(.requests[]; .slot=="orchestrator" and (.phase=="ready" or .phase=="launching" or .phase=="awaiting_ack"))' "$root/.coordination/agents.json" >/dev/null; then
-    printf 'Orchestrator is paused for handover. Open a shell and complete or cancel the handover.\n' >&2
-    exit 1
+orchestrator_session="aw-$repo_hash-$repo_name-$set_slug-orchestrator"
+orchestrator_provider=''
+orchestrator_cwd=$repository
+[[ -n $pillar_name ]] && orchestrator_cwd=$pillar_path
+orchestrator_branch=$(git -C "$orchestrator_cwd" branch --show-current 2>/dev/null || true)
+[[ -n $orchestrator_branch ]] || orchestrator_branch=${pillar_branch:-HEAD}
+
+if ((spawn_orchestrator == 1)); then
+  if [[ -n $explicit_orchestrator_provider ]]; then
+    orchestrator_provider=$explicit_orchestrator_provider
+  else
+    orchestrator_provider=$(jq -r '.orchestrator_provider // "codex"' "$config_home/config.json" 2>/dev/null || printf 'codex')
+    if ! discover_available_providers | grep -Fqx "$orchestrator_provider"; then
+      orchestrator_provider=${role_providers[${roles[0]}]}
+    fi
   fi
-  orchestrator_provider=$(agent-workspaces role-provider "$orchestrator_provider" orchestrator "$workspace_id")
-  command=$(agent-workspaces provider-command "$orchestrator_provider" fresh trusted '' '' orchestrator "$workspace_id")
-  [[ $orchestrator_provider == claude ]] && command+=" --remote-control $(printf %q "Workspaces · $set_slug")"
-  tmux new-session -d -s "$session" -c "$root/.orchestrator" bash -lc "AW_WORKSPACE_ID=$(printf %q "$workspace_id") $command; exec bash"
-  tmux set-option -q -t "$session" @aw_workspace_id "$workspace_id"
-  tmux set-option -q -t "$session" @aw_role orchestrator
-  tmux set-option -q -t "$session" @aw_provider "$orchestrator_provider"
-  tmux set-option -q -t "$session" @aw_profile trusted
-  tmux set-option -q -t "$session" @aw_repository "$repository"
-  tmux set-option -q -t "$session" @aw_set "$set_slug"
-  if [[ -n $pillar_name ]]; then
-    tmux set-option -q -t "$session" @aw_layout_mode pillar
-    tmux set-option -q -t "$session" @aw_pillar "$pillar_name"
+
+  if ! tmux has-session -t "=$orchestrator_session" 2>/dev/null; then
+    if [[ -f $root/.coordination/agents.json ]] && jq -e 'any(.requests[]; .slot=="orchestrator" and (.phase=="ready" or .phase=="launching" or .phase=="awaiting_ack"))' "$root/.coordination/agents.json" >/dev/null 2>&1; then
+      printf 'Orchestrator is paused for handover. Open a shell and complete or cancel the handover.\n' >&2
+      exit 1
+    fi
+    orchestrator_provider=$(agent-workspaces role-provider "$orchestrator_provider" orchestrator "$workspace_id" 2>/dev/null || printf '%s' "$orchestrator_provider")
+    command=$(build_agent_command "$orchestrator_provider" fresh trusted '' '' '' orchestrator "$workspace_id")
+    [[ $orchestrator_provider == claude ]] && command+=" --remote-control $(printf %q "Workspaces · $set_slug")"
+    case "$orchestrator_provider" in
+      agy|claude|codex)
+        command+=" --add-dir $(printf %q "$root/.coordination") --add-dir $(printf %q "$root/.orchestrator")"
+        ;;
+    esac
+    orch_env="AW_WORKSPACE_ID=$(printf %q "$workspace_id") AW_COORDINATION_DIR=$(printf %q "$root/.coordination") AW_ORCHESTRATOR_DIR=$(printf %q "$root/.orchestrator")"
+    [[ -z $pillar_name ]] || orch_env+=" AW_PILLAR=$(printf %q "$pillar_name")"
+    shell_bin=${SHELL:-/bin/zsh}
+    orch_wrapped="$orch_env $command; agent-workspaces remember-session $(printf %q "$orchestrator_session") $(printf %q "$orchestrator_provider") $(printf %q "$orchestrator_cwd") >/dev/null 2>&1 || true; exec $(printf %q "$shell_bin")"
+
+    tmux new-session -d -s "$orchestrator_session" -c "$orchestrator_cwd" bash -lc "$orch_wrapped"
+
+    orch_model=$(resolve_effective_model "$orchestrator_provider" orchestrator '')
+    orch_effort=$(resolve_effective_effort "$orchestrator_provider" '')
+
+    tmux set-option -q -t "$orchestrator_session" status off
+    tmux set-option -q -t "$orchestrator_session" @aw_workspace_id "$workspace_id"
+    tmux set-option -q -t "$orchestrator_session" @aw_role orchestrator
+    tmux set-option -q -t "$orchestrator_session" @aw_assignment_role ORCHESTRATOR
+    tmux set-option -q -t "$orchestrator_session" @aw_provider "$orchestrator_provider"
+    tmux set-option -q -t "$orchestrator_session" @aw_profile trusted
+    tmux set-option -q -t "$orchestrator_session" @aw_model "$orch_model"
+    tmux set-option -q -t "$orchestrator_session" @aw_effort "$orch_effort"
+    tmux set-option -q -t "$orchestrator_session" @aw_branch "$orchestrator_branch"
+    tmux set-option -q -t "$orchestrator_session" @aw_workdir "$orchestrator_cwd"
+    tmux set-option -q -t "$orchestrator_session" @aw_repository "$repository"
+    tmux set-option -q -t "$orchestrator_session" @aw_set "$set_slug"
+    tmux set-option -q -t "$orchestrator_session" @aw_launch_mode "$launch_mode"
+    if [[ -n $pillar_name ]]; then
+      tmux set-option -q -t "$orchestrator_session" @aw_layout_mode pillar
+      tmux set-option -q -t "$orchestrator_session" @aw_pillar "$pillar_name"
+    fi
+    if [[ ${AW_NO_BG_POLL:-0} != 1 ]]; then
+      (
+        sleep 4
+        agent-workspaces remember-session "$orchestrator_session" "$orchestrator_provider" "$orchestrator_cwd" >/dev/null 2>&1 || true
+        run_panel_sessions_helper refresh "$panel_session" >/dev/null 2>&1 || true
+      ) </dev/null >/dev/null 2>&1 &
+      disown 2>/dev/null || true
+    fi
+  else
+    tmux set-option -q -t "$orchestrator_session" status off
+    existing_orch_sid=$(tmux show-option -qv -t "$orchestrator_session" @aw_provider_session_id 2>/dev/null || true)
+    [[ -z $existing_orch_sid ]] || session_initial_sids["$orchestrator_session"]=$existing_orch_sid
   fi
+
+  agent-workspaces monitor-start "$workspace_id"
 fi
 
-agent-workspaces monitor-start "$workspace_id"
-printf 'Workspace: %s\nRoot: %s\n' "$workspace_id" "$root"
+printf 'Workspace: %s\nRoot: %s\nMode: %s\n' "$workspace_id" "$root" "$launch_mode"
 printf 'Worktrees:\n'
-for role in "${roles[@]}"; do printf '  %-12s %-14s %s\n' "$role" "${role_profiles[$role]}" "${role_paths[$role]}"; done
-printf 'Orchestrator: %s\n' "$root/.orchestrator"
+for role in "${roles[@]}"; do
+  printf '  %-12s %-14s %s\n' "$role" "${role_profiles[$role]}" "${role_paths[$role]}"
+done
+if ((spawn_orchestrator == 1)); then
+  printf 'Orchestrator: %s (%s)\n' "$orchestrator_cwd" "$root/.orchestrator"
+fi
 
-if [[ $(uname -s) == Darwin ]]; then
-  panel_session="aw-$repo_hash-$repo_name-$set_slug-panel"
-  panel_roles=("${roles[@]}" orchestrator)
+if ((is_darwin_panel == 1)); then
+  panel_roles=("${roles[@]}")
   panel_sessions=()
+  panel_labels=()
   panel_panes=()
-  for role in "${roles[@]}"; do panel_sessions+=("aw-$repo_hash-$repo_name-$set_slug-$role"); done
-  panel_sessions+=("$session")
+  for role in "${roles[@]}"; do
+    t_sess="aw-$repo_hash-$repo_name-$set_slug-$role"
+    panel_sessions+=("$t_sess")
+    panel_labels+=("$(format_pane_label "${role_assignments[$role]}" "${role_providers[$role]}" "${role_profiles[$role]}" "${role_branches[$role]}" "${session_initial_sids[$t_sess]:-}")")
+  done
+  if ((spawn_orchestrator == 1)); then
+    panel_roles+=(orchestrator)
+    panel_sessions+=("$orchestrator_session")
+    panel_labels+=("$(format_pane_label "orchestrator" "$orchestrator_provider" "trusted" "$orchestrator_branch" "${session_initial_sids[$orchestrator_session]:-}")")
+  fi
 
-  if ! tmux has-session -t "$panel_session" 2>/dev/null; then
+  panel_spec="$launch_mode:${panel_roles[*]}"
+  if tmux has-session -t "=$panel_session" 2>/dev/null; then
+    existing_spec=$(tmux show-option -qv -t "$panel_session" @aw_panel_spec 2>/dev/null || true)
+    if [[ -n $explicit_mode || -n $explicit_providers || -n $resume_session_id ]] && [[ -n $existing_spec && $existing_spec != "$panel_spec" ]]; then
+      tmux kill-session -t "=$panel_session" 2>/dev/null || true
+    fi
+  fi
+
+  status_left_val=" AW · $repo_name/$set_slug [$launch_mode] "
+  status_right_val=" ^A a agents · ^A s sessions · ^A t theme · ^A z zoom · ^A d detach "
+
+  if ! tmux has-session -t "=$panel_session" 2>/dev/null; then
     for ((index=0; index<${#panel_roles[@]}; index++)); do
       target_session=${panel_sessions[$index]}
+      pane_label=${panel_labels[$index]}
       nested_command=$(printf 'env -u TMUX -u TMUX_PANE tmux attach-session -t %q; exec %q' "$target_session" "${SHELL:-/bin/zsh}")
       if ((index == 0)); then
-        pane_id=$(tmux new-session -d -P -F '#{pane_id}' -s "$panel_session" -n agents -c "$root" "$nested_command")
+        pane_id=$(tmux new-session -d -P -F '#{pane_id}' -s "$panel_session" -n agents -c "$target_dir" "$nested_command")
         tmux set-option -q -t "$panel_session" @aw_workspace_id "$workspace_id"
         tmux set-option -q -t "$panel_session" @aw_role panel
+        tmux set-option -q -t "$panel_session" @aw_launch_mode "$launch_mode"
+        tmux set-option -q -t "$panel_session" @aw_panel_spec "$panel_spec"
         tmux set-option -q -t "$panel_session" @aw_repository "$repository"
         tmux set-option -q -t "$panel_session" @aw_set "$set_slug"
+        if [[ -n $pillar_name ]]; then
+          tmux set-option -q -t "$panel_session" @aw_layout_mode pillar
+          tmux set-option -q -t "$panel_session" @aw_pillar "$pillar_name"
+          tmux set-option -q -t "$panel_session" @aw_pillar_path "$pillar_path"
+        fi
         tmux set-option -q -t "$panel_session" prefix C-a
         tmux set-option -q -t "$panel_session" mouse on
-        tmux set-option -q -t "$panel_session" status-left " Agents · $set_slug "
-        tmux set-option -q -t "$panel_session" status-right 'Ctrl-a t theme · arrows · d detach'
+        tmux set-option -q -t "$panel_session" status on
+        tmux set-option -q -t "$panel_session" status-position bottom
+        tmux set-option -q -t "$panel_session" status-left-length 48
+        tmux set-option -q -t "$panel_session" status-right-length 84
+        tmux set-option -q -t "$panel_session" status-left "$status_left_val"
+        tmux set-option -q -t "$panel_session" status-right "$status_right_val"
+        tmux set-window-option -q -t "$panel_session:agents" window-status-format ""
+        tmux set-window-option -q -t "$panel_session:agents" window-status-current-format ""
+        tmux set-window-option -q -t "$panel_session:agents" allow-rename off
+        tmux set-window-option -q -t "$panel_session:agents" automatic-rename off
         tmux set-window-option -q -t "$panel_session:agents" pane-border-status top
-        tmux set-window-option -q -t "$panel_session:agents" pane-border-format ' #{pane_index}:#{pane_title} '
+        tmux set-window-option -q -t "$panel_session:agents" pane-border-lines single 2>/dev/null || true
+        tmux set-window-option -q -t "$panel_session:agents" pane-border-format '#{?pane_active,#[bold] > ,   }#{pane_index} │ #{?#{@aw_pane_label},#{@aw_pane_label},#{pane_title}} '
       else
-        case "$index" in
-          1) split_flag=-h; target_pane=${panel_panes[0]} ;;
-          2) split_flag=-v; target_pane=${panel_panes[0]} ;;
-          *) split_flag=-v; target_pane=${panel_panes[1]} ;;
-        esac
-        pane_id=$(tmux split-window "$split_flag" -P -F '#{pane_id}' -t "$target_pane" -c "$root" "$nested_command")
-        tmux select-layout -t "$panel_session:agents" tiled >/dev/null
+        if ((${#panel_roles[@]} == 2)); then
+          pane_id=$(tmux split-window -h -P -F '#{pane_id}' -t "${panel_panes[0]}" -c "$target_dir" "$nested_command")
+          tmux select-layout -t "$panel_session:agents" even-horizontal >/dev/null
+        else
+          case "$index" in
+            1) split_flag=-h; target_pane=${panel_panes[0]} ;;
+            2) split_flag=-v; target_pane=${panel_panes[0]} ;;
+            *) split_flag=-v; target_pane=${panel_panes[1]} ;;
+          esac
+          pane_id=$(tmux split-window "$split_flag" -P -F '#{pane_id}' -t "$target_pane" -c "$target_dir" "$nested_command")
+          tmux select-layout -t "$panel_session:agents" tiled >/dev/null
+        fi
       fi
-      tmux select-pane -t "$pane_id" -T "${panel_roles[$index]}"
+      tmux set-option -p -q -t "$pane_id" @aw_target_session "$target_session"
+      tmux set-option -p -q -t "$pane_id" @aw_pane_label "$pane_label"
+      tmux select-pane -t "$pane_id" -T "$pane_label"
       panel_panes+=("$pane_id")
     done
-    tmux select-pane -t "${panel_panes[$((${#panel_panes[@]} - 1))]}"
+    tmux select-pane -t "${panel_panes[0]}"
   fi
 
-  theme_bin="$(cd "$(dirname "$0")" && pwd)/panel-theme"
+  theme_bin="$script_dir/panel-theme"
   if [[ -x $theme_bin ]]; then
     "$theme_bin" install-binding || true
-    "$theme_bin" apply-saved "$panel_session" || true
-    tmux set-option -q -t "$panel_session" status-right 'Ctrl-a t theme · arrows · d detach'
+    if "$theme_bin" current >/dev/null 2>&1; then
+      "$theme_bin" apply-saved "$panel_session" || true
+    else
+      "$theme_bin" apply "$panel_session" tokyo-night >/dev/null 2>&1 || true
+    fi
+    tmux set-option -q -t "$panel_session" status-left "$status_left_val"
+    tmux set-option -q -t "$panel_session" status-right "$status_right_val"
   fi
+  run_panel_sessions_helper install-binding || true
 
-  ((no_attach == 1)) && exit 0
-  if [[ -n ${TMUX:-} ]]; then
-    tmux switch-client -t "$panel_session"
-  else
-    exec tmux attach-session -t "$panel_session"
-  fi
+  attach_or_switch "$panel_session"
 else
-  ((no_attach == 1)) && exit 0
-  exec tmux attach-session -t "$session"
+  primary_attach="aw-$repo_hash-$repo_name-$set_slug-${roles[0]}"
+  ((spawn_orchestrator == 1)) && primary_attach=$orchestrator_session
+  attach_or_switch "$primary_attach"
 fi
