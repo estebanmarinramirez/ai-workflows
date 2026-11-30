@@ -6,7 +6,7 @@ export PATH := $(BREW_PREFIX)/opt/coreutils/libexec/gnubin:$(BREW_PREFIX)/opt/fi
 export TMPDIR := /private/tmp
 endif
 
-.PHONY: install install-macos test check portability-check gesture-transport-check
+.PHONY: install install-macos test check check-rust portability-check gesture-transport-check
 gesture-transport-check:
 	python3 tests/gesture-transport
 install:
@@ -14,6 +14,14 @@ install:
 
 install-macos:
 	./packaging/install-macos
+
+check-rust:
+	@if command -v cargo >/dev/null 2>&1; then \
+		cargo test --manifest-path crates/aw-tui/Cargo.toml; \
+		cargo clippy --manifest-path crates/aw-tui/Cargo.toml --all-targets -- -D warnings; \
+	else \
+		printf 'Skipping check-rust: cargo not found in PATH\n'; \
+	fi
 
 test:
 	python3 tests/zed
@@ -52,7 +60,7 @@ test:
 	bash ./tests/macos-lock
 	bash ./tests/pillar-mode
 
-check: test
+check: test check-rust
 	bash -n bin/agent-workspaces lib/core.sh packaging/install packaging/migrate packaging/rollback tests/run tests/catalog tests/manager-tree tests/panel-theme tests/macos-lock tests/pillar-mode
 ifeq ($(UNAME_S),Darwin)
 	plutil -lint -s compat/macos/dev.agent-workspaces.usage.plist

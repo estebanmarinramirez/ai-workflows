@@ -43,6 +43,11 @@ for source_file in "$root/compat/portable"/*; do
   { printf '#!%s/bin/bash\nexport PATH=%q:"$PATH"\n' "$brew_prefix" "$wrapper_path"; tail -n +2 "$source_file"; } >"$target"
   chmod +x "$target"
 done
+if [[ -f $root/crates/aw-tui/Cargo.toml ]] && command -v cargo >/dev/null 2>&1; then
+  aw_tui_target="${CARGO_TARGET_DIR:-$root/crates/aw-tui/target}"
+  cargo build --release --locked --manifest-path "$root/crates/aw-tui/Cargo.toml" --target-dir "$aw_tui_target"
+  install -m 0755 "$aw_tui_target/release/aw-tui" "$bin_root/aw-tui"
+fi
 "$bin_root/agent-workspaces" migrate
 "$bin_root/agent-workspaces" doctor
 

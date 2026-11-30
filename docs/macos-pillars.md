@@ -13,9 +13,28 @@ This guide documents how to run Hydrogen's nine persistent pillar worktrees nati
    - Live trading execution remains gated behind `ExecCommand` and explicit human confirmation.
    - Never run full-file `rustfmt` or `cargo fmt` on compact Hydrogen files (it expands compact files past `budgets.toml` line caps).
 
-## 2. Launching Pillar Workspaces (`workspaces` and `workspaces-open`)
+## 2. Launching Pillar Workspaces (`aw-tui`, `workspaces`, and `workspaces-open`)
 
-### Interactive TUI (`workspaces`)
+### Rust Terminal Cockpit (`aw-tui`)
+
+Launch the standalone Rust three-pane cockpit (`crates/aw-tui`, installed to `~/.local/bin/aw-tui` by `make install-macos`):
+
+```sh
+aw-tui --repo /Users/hyper-dev/Developer/in-review/trading-system
+aw-tui --repo /Users/hyper-dev/Developer/in-review/trading-system --pillar spark
+aw-tui --dump-keymap
+```
+
+Key capabilities inside `aw-tui`:
+- `/` or `Ctrl+P`: zero-allocation `nucleo-matcher` fuzzy filter across repositories, all nine Hydrogen pillars, crate seams, scoped MCP servers, Python environments, and saved sets.
+- `1` / `2` / `3` (`Tab` / `Shift+Tab`): switch center inspector between `[1] Overview & Seams`, `[2] Tasks & Orchestrator` (`.coordination/*/state.json` and `.orchestrator/snapshot.md`), and `[3] Verifier & Gate Output`.
+- `c` / `v`: run `hydrogen_pillar_verifier.py` asynchronously for `--stage execute` (`c`) or `--stage verify` (`v`) without blocking UI rendering.
+- `d`: open the multi-line `tui-textarea` Task Dispatch Composer (`Ctrl+S` dispatches via `agent-workspaces dispatch`, `Ctrl+Z` / `Ctrl+R` undo/redo).
+- `t` / `T`: open the 23-palette `panel-theme` picker with live preview or cycle themes.
+- `Enter` / `o` / `O`: restore terminal cleanly and attach (`Enter`/`o`) or prepare detached (`O`) the 2x2 `tmux` cockpit via `workspaces-open --pillar <name>`.
+- `F1` / `?`: inspect the keymap reference auto-generated from `KEYMAP`.
+
+### Interactive FZF Tree (`workspaces`)
 
 Run `workspaces` from Ghostty or any macOS terminal:
 
