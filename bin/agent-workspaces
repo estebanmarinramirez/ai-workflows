@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
 set -euo pipefail
 source "${AW_LIB:-$(dirname "$(realpath "$0")")/../lib/core.sh}"
@@ -91,8 +91,12 @@ case "$cmd" in
   provider-slots)
     layout=${1:-$(jq -r '.default_layout // "adaptive-grid"' "$AW_CONFIG_FILE")}
     case "$layout" in adaptive-grid|three-plus-orchestrator|four-windows) ;; *) aw_die "unknown layout: $layout" ;; esac
-    mapfile -t providers < <("$0" available-providers)
-    ((${#providers[@]})) || exit 1
+    mapfile -t configured_providers < <(jq -r '(.worker_providers // .providers)[]' "$AW_CONFIG_FILE" | awk 'NF && !seen[$0]++')
+    providers=()
+    for provider in "${configured_providers[@]}"; do
+      aw_provider_available "$provider" && providers+=("$provider")
+    done
+    ((${#providers[@]})) || aw_die 'no configured worker providers are available'
     for provider in "${providers[@]:0:3}"; do printf '%s\t%s\n' "$provider" "$provider"; done
     if [[ $layout == four-windows ]]; then
       # Repeated providers still have independent sessions, branches and roles.
@@ -107,6 +111,27 @@ case "$cmd" in
     case "$layout" in adaptive-grid|four-windows) ;; *) aw_die "unknown layout: $layout" ;; esac
     aw_atomic_jq "$AW_CONFIG_FILE" --arg layout "$layout" '.default_layout=$layout'
     printf 'Default layout: %s (new workspaces)\n' "$layout"
+    ;;
+  worker-providers-set)
+    selection=${1:?comma-separated provider ids, or default}
+    if [[ $selection == default ]]; then
+      aw_atomic_jq "$AW_CONFIG_FILE" 'del(.worker_providers)'
+      printf 'Worker providers: all configured providers\n'
+      exit 0
+    fi
+    IFS=',' read -r -a worker_providers <<<"$selection"
+    ((${#worker_providers[@]})) || aw_die 'at least one worker provider is required'
+    for ((i=0; i<${#worker_providers[@]}; i++)); do
+      provider=${worker_providers[$i]}
+      [[ -n $provider ]] || aw_die 'worker provider ids cannot be empty'
+      for ((j=0; j<i; j++)); do
+        [[ $provider != "${worker_providers[$j]}" ]] || aw_die "duplicate worker provider: $provider"
+      done
+      aw_provider_available "$provider" || aw_die "worker provider is disabled or not installed: $provider"
+    done
+    providers_json=$(printf '%s\n' "${worker_providers[@]}" | jq -Rsc 'split("\n")|map(select(length>0))')
+    aw_atomic_jq "$AW_CONFIG_FILE" --argjson providers "$providers_json" '.worker_providers=$providers'
+    printf 'Worker providers: %s\n' "$(IFS=', '; printf '%s' "${worker_providers[*]}")"
     ;;
   provider-enable|provider-disable)
     provider=${1:?provider}; [[ -f $AW_PROVIDER_HOME/$provider.json ]] || aw_die "unknown provider: $provider"

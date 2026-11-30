@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+bin=$root/compat/portable/panel-theme
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+names=$("$bin" list)
+printf '%s\n' "$names" | grep -qx tokyo-night
+printf '%s\n' "$names" | grep -qx catppuccin-latte
+printf '%s\n' "$names" | grep -qx white
+if printf '%s\n' "$names" | grep -qx hermes-bloodline; then
+  printf 'community theme leaked into the basic list\n' >&2
+  exit 1
+fi
+test "$(printf '%s\n' "$names" | wc -l | tr -d ' ')" -eq 23
+
+show=$("$bin" show tokyo-night)
+[[ $show == $'tokyo-night\tdark\t#1a1b26\t'* ]]
+
+if "$bin" show not-a-theme >/dev/null 2>"$tmp/bad"; then
+  printf 'unknown theme was accepted\n' >&2
+  exit 1
+fi
+
+cat >"$tmp/tmux" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"$TMUX_LOG"
+case "$1" in
+  has-session) exit 0 ;;
+esac
+exit 0
+EOF
+chmod +x "$tmp/tmux"
+
+log=$tmp/tmux.log
+PATH="$tmp:$PATH" TMUX_LOG=$log "$bin" apply agents tokyo-night
+grep -q 'status-style bg=#1a1b26,fg=#a9b1d6' "$log"
+grep -q 'status-left-style bg=#7aa2f7,fg=#1a1b26' "$log"
+grep -q 'pane-active-border-style fg=#7aa2f7' "$log"
+grep -q '@aw_panel_theme tokyo-night' "$log"
+if grep -q omarchy-theme-set "$log"; then
+  printf 'apply changed the desktop theme\n' >&2
+  exit 1
+fi
+
+: >"$log"
+PATH="$tmp:$PATH" TMUX_LOG=$log "$bin" apply agents last-horizon
+grep -q 'pane-border-style fg=#584e51' "$log"
+
+if PATH="$tmp:$PATH" TMUX_LOG=$log "$bin" apply 'bad session' tokyo-night >/dev/null 2>&1; then
+  printf 'unsafe session name was accepted\n' >&2
+  exit 1
+fi
+
+config=$tmp/config
+saved=$config/agent-workspaces/panel-theme
+: >"$log"
+XDG_CONFIG_HOME=$config PATH="$tmp:$PATH" TMUX_LOG=$log "$bin" apply-saved agents
+test ! -s "$log"
+printf 'tokyo-night\n' >"$tmp/ignored"
+mkdir -p "$config/agent-workspaces"
+printf 'nord\n' >"$saved"
+: >"$log"
+XDG_CONFIG_HOME=$config PATH="$tmp:$PATH" TMUX_LOG=$log "$bin" apply-saved agents
+grep -q 'status-style bg=#2e3440,fg=#d8dee9' "$log"
+test "$(XDG_CONFIG_HOME=$config "$bin" current)" = nord
+
+printf 'not-a-theme\n' >"$saved"
+if XDG_CONFIG_HOME=$config "$bin" current >/dev/null; then
+  printf 'saved unknown theme was treated as current\n' >&2
+  exit 1
+fi
+
+bash -n "$root/compat/portable/workspaces-open" "$root/compat/bin/omarchy-tmux-panel" "$bin"
+grep -q 'panel-theme' "$root/compat/portable/workspaces-open"
+grep -q 'ctrl-t' "$root/compat/bin/omarchy-tmux-panel"
+
+printf 'ok - panel theme list is the Omarchy basic set and apply paints only the tmux panel\n'

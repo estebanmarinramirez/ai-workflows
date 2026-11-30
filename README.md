@@ -2,9 +2,11 @@
 
 Workspaces is a portable control plane for persistent coding-agent worktrees. It coordinates independent providers, tmux sessions, evidence-backed tasks, integration gates, and approval-gated publication. Omarchy provides the richest desktop adapter; macOS uses the same coordination core through a terminal-native interface.
 
-Provider participation is capability-based, not triad-dependent. A workspace opens with every enabled provider currently installed: one provider gives a useful solo workflow, two add independent review, and three enable the full lead/reviewer/verifier pattern. Disable an unavailable subscription without uninstalling its CLI using `agent-workspaces provider-disable PROVIDER`; restore it with `provider-enable PROVIDER`.
+Provider participation is capability-based, not triad-dependent. By default, a workspace opens with every enabled provider currently installed: one provider gives a useful solo workflow, two add independent review, and three enable the full lead/reviewer/verifier pattern. Use `agent-workspaces worker-providers-set` to choose a separate worker roster. Disable an unavailable subscription without uninstalling its CLI using `agent-workspaces provider-disable PROVIDER`; restore it with `provider-enable PROVIDER`.
 
 On Omarchy, open **Workspaces → Workspaces Manager** for the primary flow. It presents one catalog of local checkouts, managed workspaces, and repositories from configured GitHub owners. Select a local repository to open a multi-agent workspace, launch Omarchy's default agent, or open a terminal; select a GitHub-only repository to confirm a clone and open it.
+
+On macOS, `workspaces` presents repositories with their linked Git worktrees and agent sets as nested fzf trees. The preview shows branch state, worker roles, and live tmux sessions. Select a branch worktree to open its folder or start a collaboration from that commit.
 
 ## Zed-native frontend (experimental)
 
@@ -31,7 +33,7 @@ make install-macos
 workspaces
 ```
 
-The macOS installer uses Homebrew Bash and GNU compatibility tools, installs a `launchd` monitor per opened workspace, and keeps all agents in persistent tmux sessions. `workspaces-open /path/to/repository my-feature` is the non-interactive entry point. Desktop window tiling is intentionally optional; tmux persistence and the coordination contract do not depend on a particular terminal or window manager.
+The macOS installer uses Homebrew Bash and GNU compatibility tools, installs a `launchd` monitor per opened workspace, and keeps all agents in persistent tmux sessions. `workspaces` is the interactive tree browser; `workspaces-open /path/to/repository my-feature` opens a set directly. Run `workspaces-open` with no arguments inside a Git checkout to use that checkout automatically. From a linked worktree, new agent branches start at its current commit and use a checkout-specific branch namespace. Managed worktrees live under `~/.local/share/agent-workspaces/`. Desktop window tiling is intentionally optional; tmux persistence and the coordination contract do not depend on a particular terminal or window manager.
 
 ## Safety model
 
@@ -86,6 +88,7 @@ agent-workspaces collision TASK_DIR
 agent-workspaces reconcile-pr TASK_DIR --pr NUMBER
 agent-workspaces recover WORKSPACE_ID [ROLE]
 agent-workspaces orchestrator-set PROVIDER MODEL [WORKER_MODEL]
+agent-workspaces worker-providers-set PROVIDER[,PROVIDER...]|default
 agent-workspaces models PROVIDER [--json | --efforts MODEL]
 agent-workspaces routing WORKSPACE_ID [show|reconcile] [--json]
 agent-workspaces routing WORKSPACE_ID effort-mode --mode auto|fixed
@@ -102,7 +105,27 @@ agent-workspaces migrate
 
 The Omarchy installer creates a timestamped rollback bundle before replacing managed files.
 
-The desktop grid has one pane per available configured provider plus one conversational orchestrator, capped at four panes total. Three providers produce the full 2×2 layout; two providers produce three panes; one provider still produces two panes. Opening an older workspace reconciles its saved roster so newly available providers are no longer omitted.
+The desktop grid has one pane per available configured worker provider plus one conversational orchestrator, capped at four panes total. The worker roster defaults to all configured providers; `worker-providers-set` can select a subset while keeping the orchestrator provider independent. Three worker slots produce the full 2×2 layout. Opening an older workspace reconciles its saved roster so newly available providers are no longer omitted.
+
+### Codex orchestrator with three Grok workers
+
+Set the worker roster to Grok, choose Codex for the conversational orchestrator,
+and enable the three-worker layout:
+
+```bash
+agent-workspaces worker-providers-set grok
+agent-workspaces orchestrator-set codex gpt-6.1-sol
+agent-workspaces layout-set four-windows
+workspaces-open /path/to/repository codex-grok
+```
+
+The workspace gets three independent Grok worktrees and tmux sessions, plus a
+Codex orchestrator session. On macOS, `workspaces-open` opens a 2×2 tmux panel
+that displays those four persistent sessions. Use `Ctrl-a` plus an arrow key to
+move between panes, `Ctrl-a t` to switch the panel among Omarchy's built-in
+themes, and `Ctrl-a d` to detach while leaving the agents running.
+Ghostty or Kitty can host tmux; automatic placement of four separate desktop
+windows remains an Omarchy feature. These settings apply to newly opened sets.
 
 ### Four windows on one desktop
 
@@ -112,9 +135,9 @@ set, launch `AW_LAYOUT=four-windows OMARCHY_AGENT_REPOSITORY=/path/to/repo
 omarchy-agent-grid` (on one shell line). The preset is saved in `workspace.json`.
 
 This keeps one orchestrator and three independent workers in four terminal
-windows on the same desktop. With fewer than three enabled providers, the preset
-fills the remaining slots with repeated providers (for example `codex-2` and
-`codex-3`), each with its own worktree, branch and persistent tmux session. Lead,
+windows on the same desktop. With fewer than three configured worker providers,
+the preset fills the remaining slots with repeated providers (for example
+`codex-2` and `codex-3`), each with its own worktree, branch and persistent tmux session. Lead,
 review and verification remain separate roles; repeated providers offer less
 cross-provider independence. Existing role slots are preserved; if a changed
 roster would exceed three workers, create a new collaboration set. Reopening

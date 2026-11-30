@@ -48,8 +48,8 @@ while true; do
     --delimiter='\t' --with-nth=2 --nth=1 --accept-nth=1 \
     --layout=reverse --no-border --info=inline-right --highlight-line \
     --pointer='›' --prompt='Sessions  ' --separator='─' --scrollbar='│' \
-    --header='enter session · alt-o open 4 · alt-h hide 4 · alt-x end 4 · ctrl-w workspaces' \
-    --expect=enter,alt-o,alt-h,alt-x,ctrl-w,ctrl-e,ctrl-r,ctrl-n,ctrl-x \
+    --header='enter session · alt-o open 4 · alt-h hide 4 · alt-x end 4 · ctrl-t theme · ctrl-w workspaces' \
+    --expect=enter,alt-o,alt-h,alt-x,ctrl-w,ctrl-t,ctrl-e,ctrl-r,ctrl-n,ctrl-x \
     --bind='tab:accept,btab:up' \
     --preview='omarchy-tmux-panel-preview {1}' \
     --preview-window='down,58%,border-top,wrap' \
@@ -67,6 +67,17 @@ while true; do
       ;;
     ctrl-w)
       exec omarchy-agent-grid
+      ;;
+    ctrl-t)
+      theme_bin="$(cd "$(dirname "$0")" && pwd)/panel-theme"
+      [[ -x $theme_bin ]] || theme_bin="$(cd "$(dirname "$0")/../portable" && pwd)/panel-theme"
+      if [[ -x $theme_bin ]]; then
+        "$theme_bin" choose "$session" || true
+        command -v omarchy-restart-gum >/dev/null 2>&1 && source omarchy-restart-gum || true
+      else
+        gum style --foreground=196 'Theme switcher is not installed.'
+        sleep 1
+      fi
       ;;
     alt-o|alt-h|alt-x)
       repository=$(tmux show-option -qv -t "$session" @aw_repository)

@@ -3,12 +3,15 @@ set -euo pipefail
 
 repository=${1:-}
 if [[ -z $repository ]]; then
-  mapfile -t repositories < <(find "$HOME/Developer" "$HOME/Work" "$HOME/Projects" "$HOME/Code" -maxdepth 4 -type d -name .git -print 2>/dev/null | sed 's#/.git$##' | sort -u)
-  ((${#repositories[@]})) || { printf 'No Git repositories found. Pass one explicitly: workspaces-open PATH [NAME]\n' >&2; exit 1; }
-  repository=$(printf '%s\n' "${repositories[@]}" | fzf --scheme=path --prompt='Repository  ') || exit 0
+  repository=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)
+  if [[ -z $repository ]]; then
+    mapfile -t repositories < <(find "$HOME/Developer" "$HOME/Work" "$HOME/Projects" "$HOME/Code" -maxdepth 4 -name .git \( -type d -o -type f \) -print 2>/dev/null | sed 's#/.git$##' | sort -u)
+    ((${#repositories[@]})) || { printf 'No Git repositories found. Pass one explicitly: workspaces-open PATH [NAME]\n' >&2; exit 1; }
+    repository=$(printf '%s\n' "${repositories[@]}" | fzf --scheme=path --prompt='Repository  ') || exit 0
+  fi
 fi
+repository=$(git -C "$repository" rev-parse --show-toplevel) || { printf 'Not a Git worktree: %s\n' "$repository" >&2; exit 1; }
 repository=$(cd "$repository" && pwd)
-git -C "$repository" rev-parse --is-inside-work-tree >/dev/null
 set_name=${2:-default}; set_slug=$(tr -cs '[:alnum:]_-' '-' <<<"$set_name" | sed 's/^-//;s/-$//')
 repo_hash=$(printf '%s' "$repository" | shasum -a 256 | cut -c1-10)
 repo_name=$(basename "$repository")
@@ -16,13 +19,21 @@ workspace_id="$repo_hash:$set_slug"
 root="${XDG_DATA_HOME:-$HOME/.local/share}/agent-workspaces/$repo_name-$repo_hash/$set_slug"
 mkdir -p "$root/.coordination" "$root/.orchestrator"
 cp "$HOME/.config/agent-workspaces/instructions/ORCHESTRATOR.md" "$root/.orchestrator/AGENTS.md"
-base=$(git -C "$repository" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || printf 'HEAD')
+if [[ -f $repository/.git ]]; then
+  # When started inside a linked worktree, use that checkout's current commit
+  # as the base for this independent collaboration set.
+  base=HEAD
+  branch_prefix="agents/$set_slug/$repo_hash"
+else
+  branch_prefix="agents/$set_slug"
+  base=$(git -C "$repository" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || printf 'HEAD')
+fi
 declare -A role_providers=()
 roles=()
 while IFS=$'\t' read -r role provider; do roles+=("$role"); role_providers["$role"]=$provider; done < <(agent-workspaces provider-slots)
 ((${#roles[@]})) || { printf 'No enabled provider is installed.\n' >&2; exit 1; }
 for role in "${roles[@]}"; do
-  path="$root/$role"; branch="agents/$set_slug/$role"
+  path="$root/$role"; branch="$branch_prefix/$role"
   if [[ ! -d $path ]]; then
     git -C "$repository" show-ref --verify --quiet "refs/heads/$branch" && git -C "$repository" worktree add "$path" "$branch" || git -C "$repository" worktree add -b "$branch" "$path" "$base"
   fi
@@ -37,7 +48,7 @@ for role in "${roles[@]}"; do
     provider=${role_providers[$role]}
     if [[ -f $root/.coordination/agents.json ]] && jq -e --arg role "$role" 'any(.requests[]; .slot==$role and (.phase=="ready" or .phase=="launching" or .phase=="awaiting_ack"))' "$root/.coordination/agents.json" >/dev/null; then continue; fi
     provider=$(agent-workspaces role-provider "$provider" "$role" "$workspace_id")
-    command=$(agent-workspaces provider-command "$provider" resume trusted '' '' "$role" "$workspace_id")
+    command=$(agent-workspaces provider-command "$provider" fresh trusted '' '' "$role" "$workspace_id")
     tmux new-session -d -s "$session" -c "$path" bash -lc "$command; exec bash"
     tmux set-option -q -t "$session" @aw_workspace_id "$workspace_id"
     tmux set-option -q -t "$session" @aw_role "$role"
@@ -65,4 +76,62 @@ if ! tmux has-session -t "$session" 2>/dev/null; then
   tmux set-option -q -t "$session" @aw_set "$set_slug"
 fi
 agent-workspaces monitor-start "$workspace_id"
-exec tmux attach-session -t "$session"
+printf 'Workspace: %s\nRoot: %s\n' "$workspace_id" "$root"
+printf 'Worktrees:\n'
+for role in "${roles[@]}"; do printf '  %-12s %s\n' "$role" "$root/$role"; done
+printf 'Orchestrator: %s\n' "$root/.orchestrator"
+
+if [[ $(uname -s) == Darwin ]]; then
+  panel_session="aw-$repo_hash-$repo_name-$set_slug-panel"
+  panel_roles=("${roles[@]}" orchestrator)
+  panel_sessions=()
+  panel_panes=()
+  for role in "${roles[@]}"; do panel_sessions+=("aw-$repo_hash-$repo_name-$set_slug-$role"); done
+  panel_sessions+=("$session")
+
+  if ! tmux has-session -t "$panel_session" 2>/dev/null; then
+    for ((index=0; index<${#panel_roles[@]}; index++)); do
+      target_session=${panel_sessions[$index]}
+      nested_command=$(printf 'env -u TMUX -u TMUX_PANE tmux attach-session -t %q; exec %q' "$target_session" "${SHELL:-/bin/zsh}")
+      if ((index == 0)); then
+        pane_id=$(tmux new-session -d -P -F '#{pane_id}' -s "$panel_session" -n agents -c "$root" "$nested_command")
+        tmux set-option -q -t "$panel_session" @aw_workspace_id "$workspace_id"
+        tmux set-option -q -t "$panel_session" @aw_role panel
+        tmux set-option -q -t "$panel_session" @aw_repository "$repository"
+        tmux set-option -q -t "$panel_session" @aw_set "$set_slug"
+        tmux set-option -q -t "$panel_session" prefix C-a
+        tmux set-option -q -t "$panel_session" mouse on
+        tmux set-option -q -t "$panel_session" status-left " Agents · $set_slug "
+        tmux set-option -q -t "$panel_session" status-right 'Ctrl-a t theme · arrows · d detach'
+        tmux set-window-option -q -t "$panel_session:agents" pane-border-status top
+        tmux set-window-option -q -t "$panel_session:agents" pane-border-format ' #{pane_index}:#{pane_title} '
+      else
+        case "$index" in
+          1) split_flag=-h; target_pane=${panel_panes[0]} ;;
+          2) split_flag=-v; target_pane=${panel_panes[0]} ;;
+          *) split_flag=-v; target_pane=${panel_panes[1]} ;;
+        esac
+        pane_id=$(tmux split-window "$split_flag" -P -F '#{pane_id}' -t "$target_pane" -c "$root" "$nested_command")
+        tmux select-layout -t "$panel_session:agents" tiled >/dev/null
+      fi
+      tmux select-pane -t "$pane_id" -T "${panel_roles[$index]}"
+      panel_panes+=("$pane_id")
+    done
+    tmux select-pane -t "${panel_panes[3]}"
+  fi
+
+  theme_bin="$(cd "$(dirname "$0")" && pwd)/panel-theme"
+  if [[ -x $theme_bin ]]; then
+    "$theme_bin" install-binding || true
+    "$theme_bin" apply-saved "$panel_session" || true
+    tmux set-option -q -t "$panel_session" status-right 'Ctrl-a t theme · arrows · d detach'
+  fi
+
+  if [[ -n ${TMUX:-} ]]; then
+    tmux switch-client -t "$panel_session"
+  else
+    exec tmux attach-session -t "$panel_session"
+  fi
+else
+  exec tmux attach-session -t "$session"
+fi

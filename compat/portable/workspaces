@@ -1,11 +1,465 @@
 #!/bin/bash
 set -euo pipefail
 
-choice=$(printf '%s\n' 'Open workspace' 'Workflow dashboard' 'Tmux sessions' 'Provider health' |
-  fzf --layout=reverse --no-border --pointer='›' --prompt='Workspaces  ') || exit 0
-case "$choice" in
-  'Open workspace') exec workspaces-open ;;
-  'Workflow dashboard') exec agent-workspaces dashboard ;;
-  'Tmux sessions') exec tmux list-sessions ;;
-  'Provider health') exec agent-workspaces doctor ;;
-esac
+data_root="${XDG_DATA_HOME:-$HOME/.local/share}/agent-workspaces"
+shopt -s nullglob
+
+git_common_dir() {
+  local root common
+  root=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || return 1
+  common=$(git -C "$root" rev-parse --git-common-dir 2>/dev/null) || return 1
+  [[ $common == /* ]] || common="$root/$common"
+  (cd "$common" && pwd -P)
+}
+
+short_path() {
+  local value=$1
+  [[ $value == "$HOME" ]] && { printf '~'; return; }
+  [[ $value == "$HOME/"* ]] && value="~${value#"$HOME"}"
+  value=${value//$'\t'/ }
+  value=${value//$'\n'/ }
+  printf '%s' "$value"
+}
+
+worktree_label() {
+  local path=$1 relative
+  [[ $path == "$data_root/"* ]] || return 0
+  relative=${path#"$data_root"/}
+  local parts=()
+  IFS=/ read -r -a parts <<<"$relative"
+  ((${#parts[@]} >= 3)) || return 0
+  if [[ ${parts[2]} == .orchestrator ]]; then
+    printf '%s · orchestrator' "${parts[1]}"
+  else
+    printf '%s · %s' "${parts[1]}" "${parts[2]}"
+  fi
+}
+
+read_worktrees() {
+  WORKTREE_PATHS=(); WORKTREE_BRANCHES=(); WORKTREE_HEADS=(); WORKTREE_PRUNABLES=()
+  local line path='' branch='' head='' prunable=false
+  while IFS= read -r line; do
+    if [[ -z $line ]]; then
+      if [[ -n $path ]]; then
+        WORKTREE_PATHS+=("$path"); WORKTREE_BRANCHES+=("${branch:-'(detached)'}")
+        WORKTREE_HEADS+=("$head"); WORKTREE_PRUNABLES+=("$prunable")
+      fi
+      path=''; branch=''; head=''; prunable=false
+      continue
+    fi
+    case "$line" in
+      'worktree '*) path=${line#worktree } ;;
+      'HEAD '*) head=${line#HEAD } ;;
+      'branch refs/heads/'*) branch=${line#branch refs/heads/} ;;
+      'detached') branch='(detached)' ;;
+      prunable*) prunable=true ;;
+    esac
+  done < <(git -C "$1" worktree list --porcelain 2>/dev/null || true)
+  if [[ -n $path ]]; then
+    WORKTREE_PATHS+=("$path"); WORKTREE_BRANCHES+=("${branch:-'(detached)'}")
+    WORKTREE_HEADS+=("$head"); WORKTREE_PRUNABLES+=("$prunable")
+  fi
+}
+
+load_workspace_manifests() {
+  WORKSPACE_MANIFESTS=(); WORKSPACE_REPOSITORIES=(); WORKSPACE_NAMES=()
+  local selected_common manifest saved_repository saved_common set_name
+  selected_common=$(git_common_dir "$1" 2>/dev/null || true)
+  [[ -n $selected_common ]] || return 0
+  for manifest in "$data_root"/*/*/workspace.json; do
+    saved_repository=$(jq -r '.repository // empty' "$manifest" 2>/dev/null || true)
+    [[ -n $saved_repository && -d $saved_repository ]] || continue
+    saved_common=$(git_common_dir "$saved_repository" 2>/dev/null || true)
+    [[ $saved_common == "$selected_common" ]] || continue
+    set_name=$(jq -r '.set // empty' "$manifest" 2>/dev/null || true)
+    [[ -n $set_name ]] || set_name=$(basename "$(dirname "$manifest")")
+    WORKSPACE_MANIFESTS+=("$manifest")
+    WORKSPACE_REPOSITORIES+=("$saved_repository")
+    WORKSPACE_NAMES+=("$set_name")
+  done
+}
+
+changed_count() {
+  local status
+  status=$(git -C "$1" status --porcelain 2>/dev/null || true)
+  awk 'END {print NR+0}' <<<"$status"
+}
+
+live_count() {
+  local id=$1 sessions
+  [[ -n $id ]] || { printf '0'; return; }
+  sessions=$(tmux list-sessions -F '#{@aw_workspace_id}' 2>/dev/null || true)
+  awk -v id="$id" '$0 == id {count++} END {print count+0}' <<<"$sessions"
+}
+
+render_workspace_manifest() {
+  local manifest=$1 set_root set_name workspace_id role_count live i role provider path branch changes marker has_orchestrator=false
+  set_root=$(dirname "$manifest")
+  set_name=$(jq -r '.set // empty' "$manifest")
+  [[ -n $set_name ]] || set_name=$(basename "$set_root")
+  workspace_id=$(jq -r '.workspace_id // empty' "$manifest")
+  role_count=$(jq -r '(.agents // [])|length' "$manifest")
+  [[ -d $set_root/.orchestrator ]] && has_orchestrator=true
+  live=$(live_count "$workspace_id")
+  printf '\033[1m▾ %s\033[0m  ·  %s/%s sessions live\n' "$set_name" "$live" "$((role_count + 1))"
+  local roles=()
+  mapfile -t roles < <(jq -r '.agents[]? | [.role,.provider] | @tsv' "$manifest")
+  for i in "${!roles[@]}"; do
+    IFS=$'\t' read -r role provider <<<"${roles[$i]}"
+    path="$set_root/$role"
+    if git -C "$path" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      branch=$(git -C "$path" branch --show-current 2>/dev/null || true); branch=${branch:-detached}
+      changes=$(changed_count "$path")
+      [[ $changes == 0 ]] || branch+=" · $changes changed"
+      if [[ $has_orchestrator == true || $i != $((${#roles[@]} - 1)) ]]; then marker='├─'; else marker='└─'; fi
+      printf '  %s %-11s  %-8s  %s\n' "$marker" "$role" "$provider" "$branch"
+    else
+      if [[ $has_orchestrator == true || $i != $((${#roles[@]} - 1)) ]]; then marker='├─'; else marker='└─'; fi
+      printf '  %s %-11s  %-8s  missing worktree\n' "$marker" "$role" "$provider"
+    fi
+  done
+  [[ $has_orchestrator == true ]] && printf '  └─ %-11s  %s\n' orchestrator "$(jq -r '.orchestrator_provider // "configured provider"' "$HOME/.config/agent-workspaces/config.json")"
+  return 0
+}
+
+render_repository_preview() {
+  local repository=$1 name branch changes path wt_branch head prunable worktree_index=0 primary_index=-1 last_index marker subject label
+  name=$(basename "$repository")
+  branch=$(git -C "$repository" branch --show-current 2>/dev/null || true); branch=${branch:-detached}
+  changes=$(changed_count "$repository")
+  printf '\033[1m%s\033[0m\n' "$name"
+  printf '%s · %s · %s\n%s\n\n' "$branch" "$([[ $changes == 0 ]] && printf clean || printf '%s changed' "$changes")" "$(short_path "$repository")" "$(git -C "$repository" log -1 --format='%h %s' 2>/dev/null | tr '\t\n' '  ' || true)"
+  read_worktrees "$repository"
+  for worktree_index in "${!WORKTREE_PATHS[@]}"; do
+    if [[ -d ${WORKTREE_PATHS[$worktree_index]}/.git ]]; then primary_index=$worktree_index; break; fi
+  done
+  ((primary_index >= 0)) || { ((${#WORKTREE_PATHS[@]})) && primary_index=0; }
+  printf '\033[1mGit worktrees\033[0m\n'
+  if ((${#WORKTREE_PATHS[@]} == 0)); then
+    printf '└─ none\n'
+  else
+    last_index=$((${#WORKTREE_PATHS[@]} - 1))
+    for worktree_index in "${!WORKTREE_PATHS[@]}"; do
+      path=${WORKTREE_PATHS[$worktree_index]}; wt_branch=${WORKTREE_BRANCHES[$worktree_index]}
+      [[ $worktree_index == "$last_index" ]] && marker='└─' || marker='├─'
+      if [[ -d $path ]]; then
+        label=$(changed_count "$path"); [[ $label == 0 ]] && label=clean || label="$label changed"
+      else
+        label=missing
+      fi
+      [[ ${WORKTREE_PRUNABLES[$worktree_index]} == true ]] && label+=' · prunable'
+      [[ $worktree_index == "$primary_index" ]] && label="primary · $label"
+      printf '%s %-28s  %-22s  %s\n' "$marker" "$wt_branch" "$label" "$(short_path "$path")"
+    done
+  fi
+  load_workspace_manifests "$repository"
+  printf '\n\033[1mAgent worktree sets\033[0m\n'
+  if ((${#WORKSPACE_MANIFESTS[@]} == 0)); then
+    printf '└─ none yet\n'
+  else
+    for worktree_index in "${!WORKSPACE_MANIFESTS[@]}"; do
+      printf '\n'
+      render_workspace_manifest "${WORKSPACE_MANIFESTS[$worktree_index]}"
+    done
+  fi
+}
+
+preview() {
+  local selection=$1 repository_id record repository index path branch head changes label
+  if [[ $selection == wt:* ]]; then
+    index=${selection##*:}; repository_id=${selection#wt:}; repository_id=${repository_id%:*}
+    [[ $index =~ ^[0-9]+$ ]] || return 0
+    record=$(agent-workspaces catalog show | jq -c --arg id "$repository_id" '.repositories[] | select(.id==$id)')
+    [[ -n $record ]] || return 0
+    repository=$(jq -r '.local_path // empty' <<<"$record")
+    read_worktrees "$repository"
+    ((index < ${#WORKTREE_PATHS[@]})) || return 0
+    path=${WORKTREE_PATHS[$index]}; branch=${WORKTREE_BRANCHES[$index]}; head=${WORKTREE_HEADS[$index]}
+    printf '\033[1m%s · branch worktree\033[0m\n\n' "$(basename "$repository")"
+    printf 'Branch    %s\n' "$branch"
+    [[ -z $head ]] || printf 'Commit    %s\n' "${head:0:12}"
+    [[ -z $head ]] || printf 'About     %s\n' "$(git -C "$repository" show -s --format='%s' "$head" 2>/dev/null | tr '\t\n' '  ')"
+    printf 'Location  %s\n' "$(short_path "$path")"
+    if [[ -d $path ]]; then
+      changes=$(changed_count "$path"); [[ $changes == 0 ]] && label=clean || label="$changes changed"
+    else
+      label=missing
+    fi
+    [[ ${WORKTREE_PRUNABLES[$index]} == true ]] && label+=' · prunable'
+    printf 'State     %s\n\n' "$label"
+    render_repository_preview "$repository"
+    return 0
+  fi
+  if [[ $selection == set:* ]]; then
+    index=${selection##*:}; repository_id=${selection#set:}; repository_id=${repository_id%:*}
+    [[ $index =~ ^[0-9]+$ ]] || return 0
+    record=$(agent-workspaces catalog show | jq -c --arg id "$repository_id" '.repositories[] | select(.id==$id)')
+    repository=$(jq -r '.local_path // empty' <<<"$record")
+    load_workspace_manifests "$repository"
+    ((index < ${#WORKSPACE_MANIFESTS[@]})) || return 0
+    render_repository_preview "$repository"
+    printf '\n'
+    render_workspace_manifest "${WORKSPACE_MANIFESTS[$index]}"
+    return 0
+  fi
+  if [[ $selection == __current__ ]]; then
+    repository=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)
+    [[ -z $repository ]] || render_repository_preview "$repository"
+    return 0
+  fi
+  [[ $selection == __* ]] && return 0
+  record=$(agent-workspaces catalog show | jq -c --arg id "$selection" '.repositories[] | select(.id==$id)')
+  [[ -n $record ]] || return 0
+  repository=$(jq -r '.local_path // empty' <<<"$record")
+  [[ -n $repository ]] && render_repository_preview "$repository"
+}
+
+if [[ ${1:-} == preview ]]; then preview "${2:-}"; exit 0; fi
+if [[ ${1:-} == preview-set ]]; then
+  repository=${2:?repository}; selection=${3:?selection}; index=${selection##*:}
+  [[ $index =~ ^[0-9]+$ ]] || exit 0
+  load_workspace_manifests "$repository"
+  ((index < ${#WORKSPACE_MANIFESTS[@]})) && render_workspace_manifest "${WORKSPACE_MANIFESTS[$index]}"
+  exit 0
+fi
+
+for dependency in git jq tmux fzf gum agent-workspaces workspaces-open; do
+  command -v "$dependency" >/dev/null 2>&1 || { printf 'Required command is missing: %s\n' "$dependency" >&2; exit 1; }
+done
+
+choose_workspace_set() {
+  local repository=$1 index manifest providers active selection new_name
+  load_workspace_manifests "$repository"
+  local set_rows=("__new__"$'\t'"＋ New collaboration set…")
+  for index in "${!WORKSPACE_MANIFESTS[@]}"; do
+    manifest=${WORKSPACE_MANIFESTS[$index]}
+    providers=$(jq -r '[.agents[]?.provider] | group_by(.) | map(.[0] + (if length>1 then " ×" + (length|tostring) else "" end)) | join(" + ")' "$manifest")
+    active=$(live_count "$(jq -r '.workspace_id // empty' "$manifest")")
+    set_rows+=("set:$index"$'\t'"▾ ${WORKSPACE_NAMES[$index]} · ${providers:-no workers} · $active live · $(short_path "${WORKSPACE_REPOSITORIES[$index]}")")
+  done
+  local set_preview
+  set_preview=$(printf 'workspaces preview-set %q {1}' "$repository")
+  selection=$(printf '%s\n' "${set_rows[@]}" | fzf \
+    --delimiter=$'\t' --with-nth=2 --accept-nth=1 --layout=reverse --no-border \
+    --info=inline-right --highlight-line --pointer='›' --prompt='Worktree set  ' \
+    --separator='─' --scrollbar='│' --header='Choose a saved collaboration set or create one' \
+    --preview="$set_preview" --preview-window='right,55%,border-left,wrap') || return 1
+  if [[ $selection == __new__ ]]; then
+    new_name=$(gum input --header='New collaboration set name' --placeholder='feature-name' --value="$(date +%Y-%m-%d)") || return 1
+    [[ -n $new_name ]] || return 1
+    CHOSEN_SET=$new_name; CHOSEN_REPOSITORY=$repository
+  else
+    index=${selection##*:}
+    [[ $index =~ ^[0-9]+$ && $index -lt ${#WORKSPACE_MANIFESTS[@]} ]] || return 1
+    CHOSEN_SET=${WORKSPACE_NAMES[$index]}; CHOSEN_REPOSITORY=${WORKSPACE_REPOSITORIES[$index]}
+  fi
+}
+
+open_terminal_here() {
+  local path=$1 name
+  name=$(basename "$path")
+  if [[ -n ${TMUX:-} ]]; then
+    tmux new-window -c "$path" -n "$name"
+  else
+    cd "$path"
+    exec "${SHELL:-/bin/zsh}" -l
+  fi
+}
+
+launch_from_worktree() {
+  local path=$1 branch=$2 set_name
+  set_name=$(gum input --header="Start a collaboration from $branch" --placeholder='feature-name' --value="${branch##*/}-$(date +%m%d)") || return 1
+  [[ -n $set_name ]] || return 1
+  exec workspaces-open "$path" "$set_name"
+}
+
+open_repository() {
+  local repository=$1 action selected_set
+  action=$(printf '%s\n' 'Open or create collaboration set' 'Open repository terminal' 'Back' |
+    gum choose --header="$(basename "$repository") · repository") || return 0
+  case "$action" in
+    'Open or create collaboration set')
+      choose_workspace_set "$repository" || return 0
+      exec workspaces-open "$CHOSEN_REPOSITORY" "$CHOSEN_SET"
+      ;;
+    'Open repository terminal') open_terminal_here "$repository" ;;
+  esac
+}
+
+open_branch_worktree() {
+  local repository=$1 index=$2
+  read_worktrees "$repository"
+  ((index < ${#WORKTREE_PATHS[@]})) || return 0
+  local path=${WORKTREE_PATHS[$index]} branch=${WORKTREE_BRANCHES[$index]} action
+  action=$(printf '%s\n' 'Open branch in terminal' 'Start collaboration from this branch' 'Back' |
+    gum choose --header="$(basename "$repository") · $branch") || return 0
+  case "$action" in
+    'Open branch in terminal')
+      [[ -d $path ]] && open_terminal_here "$path" || { printf 'Worktree folder is missing: %s\n' "$path" >&2; sleep 1; }
+      ;;
+    'Start collaboration from this branch') launch_from_worktree "$path" "$branch" ;;
+  esac
+}
+
+append_repository_group() {
+  local availability=$1 heading=$2
+  local ids=() id record repository name branch changed worktree_count set_count connector spine icon tree_connector
+  mapfile -t ids < <(jq -r --arg availability "$availability" '
+    .repositories[] |
+    (if .local and ((.remote // "") != "") then "local-remote"
+     elif .local then "local-only" else "remote-only" end) as $kind |
+    select($kind==$availability) | .id
+  ' <<<"$catalog")
+  ((${#ids[@]})) || return 0
+  rows+=("__group_${availability}__"$'\t'"▾  $heading  · ${#ids[@]}")
+  local repo_index=0
+  for id in "${ids[@]}"; do
+    record=$(jq -c --arg id "$id" '.repositories[] | select(.id==$id)' <<<"$catalog")
+    name=$(jq -r '.name' <<<"$record")
+    repository=$(jq -r '.local_path // empty' <<<"$record")
+    branch=$(jq -r '.branch // .default_branch // "detached"' <<<"$record")
+    changed=$(jq -r 'if .dirty then "changed" else "clean" end' <<<"$record")
+    worktree_count=$(jq -r '.worktree_count // 0' <<<"$record")
+    set_count=0
+    [[ -z $repository ]] || { load_workspace_manifests "$repository"; set_count=${#WORKSPACE_MANIFESTS[@]}; }
+    ((repo_index+=1)); connector='├─'; spine='│'
+    if ((repo_index == ${#ids[@]})); then connector='└─'; spine=' '; fi
+    case "$availability" in local-remote) icon='◉' ;; local-only) icon='◌' ;; *) icon='◇' ;; esac
+    local path_label=''
+    [[ -z $repository ]] || path_label=" · $(short_path "$repository")"
+    local label="$icon  $name  ·  $branch · $changed · $worktree_count worktrees · $set_count agent sets$path_label"
+    rows+=("$id"$'\t'"   $connector $label")
+    [[ -n $repository ]] || continue
+
+    read_worktrees "$repository"
+    local primary_index=-1 i linked_indices=()
+    for i in "${!WORKTREE_PATHS[@]}"; do
+      if [[ -d ${WORKTREE_PATHS[$i]}/.git ]]; then primary_index=$i; break; fi
+    done
+    ((primary_index >= 0)) || { ((${#WORKTREE_PATHS[@]})) && primary_index=0; }
+    for i in "${!WORKTREE_PATHS[@]}"; do [[ $i == "$primary_index" ]] || linked_indices+=("$i"); done
+    load_workspace_manifests "$repository"
+    local group_connector='└─' group_count=0
+    ((${#linked_indices[@]} == 0 || ${#WORKSPACE_MANIFESTS[@]} == 0)) || group_connector='├─'
+    if ((${#linked_indices[@]})); then
+      rows+=("__group_tree_${id}__"$'\t'"   $spine  $group_connector Branch worktrees · ${#linked_indices[@]}")
+      local tree_index=0 tree_connector path wt_branch head subject status workspace detail
+      for i in "${linked_indices[@]}"; do
+        ((tree_index+=1)); tree_connector='├─'; ((tree_index == ${#linked_indices[@]})) && tree_connector='└─'
+        path=${WORKTREE_PATHS[$i]}; wt_branch=${WORKTREE_BRANCHES[$i]}; head=${WORKTREE_HEADS[$i]}
+        subject=''; [[ -z $head ]] || subject=$(git -C "$repository" show -s --format='%s' "$head" 2>/dev/null | tr '\t\n' '  ')
+        status=missing; [[ ! -d $path ]] || { changed=$(changed_count "$path"); [[ $changed == 0 ]] && status=clean || status="$changed changed"; }
+        [[ ${WORKTREE_PRUNABLES[$i]} == true ]] && status+=" · prunable"
+        workspace=$(worktree_label "$path")
+        detail="$wt_branch"
+        [[ -z $subject ]] || detail+=" · $subject"
+        [[ -z $workspace ]] || detail+=" · $workspace"
+        detail+=" · $status · $(short_path "$path")"
+        rows+=("wt:$id:$i"$'\t'"   $spine     $tree_connector $detail")
+      done
+    fi
+    if ((${#WORKSPACE_MANIFESTS[@]})); then
+      rows+=("__group_sets_${id}__"$'\t'"   $spine  └─ Agent workspaces · ${#WORKSPACE_MANIFESTS[@]}")
+      local set_index=0 manifest set_label providers active wid
+      for set_index in "${!WORKSPACE_MANIFESTS[@]}"; do
+        manifest=${WORKSPACE_MANIFESTS[$set_index]}
+        providers=$(jq -r '[.agents[]?.provider] | group_by(.) | map(.[0] + (if length>1 then " ×" + (length|tostring) else "" end)) | join(" + ")' "$manifest")
+        wid=$(jq -r '.workspace_id // empty' "$manifest"); active=$(live_count "$wid")
+        set_label="${WORKSPACE_NAMES[$set_index]} · ${providers:-no workers} · $active live"
+        ((set_index == ${#WORKSPACE_MANIFESTS[@]} - 1)) && tree_connector='└─' || tree_connector='├─'
+        rows+=("set:$id:$set_index"$'\t'"   $spine     $tree_connector $set_label")
+      done
+    fi
+  done
+}
+
+if [[ ${1:-} == preview ]]; then preview "${2:-}"; exit 0; fi
+
+for dependency in git jq tmux fzf gum agent-workspaces workspaces-open; do
+  command -v "$dependency" >/dev/null 2>&1 || { printf 'Required command is missing: %s\n' "$dependency" >&2; exit 1; }
+done
+
+agent-workspaces catalog refresh >/dev/null
+
+while :; do
+  catalog=$(agent-workspaces catalog show)
+  rows=(
+    $'__group_actions__\t▾  Actions'
+    $'__refresh_local__\t   ├─ Refresh local repository catalog'
+    $'__refresh_github__\t   ├─ Refresh GitHub repository catalog'
+    $'__add__\t   ├─ Register a local repository path'
+    $'__dashboard__\t   ├─ Workflow dashboard'
+    $'__sessions__\t   ├─ Tmux sessions'
+  )
+  current_repository=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)
+  if [[ -n $current_repository ]]; then
+    current_branch=$(git -C "$current_repository" branch --show-current 2>/dev/null); current_branch=${current_branch:-detached}
+    rows+=(__provider_health__$'\t''   ├─ Provider health')
+    rows+=(__current__$'\t'"   └─ Open workspace here · $current_branch · $(short_path "$current_repository")")
+  else
+    rows+=(__provider_health__$'\t''   └─ Provider health')
+  fi
+  append_repository_group local-remote 'Local + remote repositories'
+  append_repository_group local-only 'Local repositories'
+  append_repository_group remote-only 'GitHub repositories'
+
+  selected=$(printf '%s\n' "${rows[@]}" | fzf \
+    --delimiter=$'\t' --with-nth=2 --nth=2 --accept-nth=1 \
+    --layout=reverse --no-border --info=inline-right --highlight-line \
+    --pointer='›' --prompt='Workspaces  ' --separator='─' --scrollbar='│' \
+    --header='Repositories · branches and agent sets grouped as trees · type to filter · Esc closes' \
+    --preview='workspaces preview {1}' --preview-window='down,58%,border-top,wrap' \
+    --preview-label=' Repository and worktree tree ' \
+    --color='bg:-1,bg+:#25313c,fg:#c9d1d9,fg+:#f0f6fc,hl:#79c0ff,hl+:#a5d6ff,prompt:#7ee787,pointer:#f2cc60,border:#30363d,separator:#30363d,scrollbar:#30363d,header:#8b949e') || exit 0
+
+  case "$selected" in
+    __group_* ) continue ;;
+    __refresh_local__ ) agent-workspaces catalog refresh >/dev/null; continue ;;
+    __refresh_github__ )
+      if agent-workspaces catalog refresh --github >/dev/null; then continue; fi
+      printf 'GitHub refresh failed; local repositories remain available.\n' >&2; sleep 2; continue
+      ;;
+    __add__ )
+      path=$(gum input --header='Register a local repository path' --placeholder="$HOME/Developer/project") || continue
+      [[ -n $path ]] || continue
+      agent-workspaces catalog add "$path" && continue
+      printf 'Could not register that path.\n' >&2; sleep 2; continue
+      ;;
+    __dashboard__ ) exec agent-workspaces dashboard ;;
+    __sessions__ ) exec tmux list-sessions ;;
+    __provider_health__ ) exec agent-workspaces doctor ;;
+    __current__ ) exec workspaces-open ;;
+    wt:* )
+      index=${selected##*:}; repository_id=${selected#wt:}; repository_id=${repository_id%:*}
+      [[ $index =~ ^[0-9]+$ ]] || continue
+      record=$(jq -c --arg id "$repository_id" '.repositories[] | select(.id==$id)' <<<"$catalog")
+      repository=$(jq -r '.local_path // empty' <<<"$record")
+      [[ -n $repository ]] && open_branch_worktree "$repository" "$index"
+      ;;
+    set:* )
+      index=${selected##*:}; repository_id=${selected#set:}; repository_id=${repository_id%:*}
+      [[ $index =~ ^[0-9]+$ ]] || continue
+      record=$(jq -c --arg id "$repository_id" '.repositories[] | select(.id==$id)' <<<"$catalog")
+      repository=$(jq -r '.local_path // empty' <<<"$record")
+      [[ -n $repository ]] || continue
+      load_workspace_manifests "$repository"
+      ((index < ${#WORKSPACE_MANIFESTS[@]})) || continue
+      exec workspaces-open "${WORKSPACE_REPOSITORIES[$index]}" "${WORKSPACE_NAMES[$index]}"
+      ;;
+    * )
+      record=$(jq -c --arg id "$selected" '.repositories[] | select(.id==$id)' <<<"$catalog")
+      [[ -n $record ]] || continue
+      if [[ $(jq -r '.local // false' <<<"$record") == true ]]; then
+        open_repository "$(jq -r '.local_path' <<<"$record")"
+      else
+        name=$(jq -r '.name' <<<"$record")
+        clone_root=$(jq -r '.repository_catalog.clone_root // "~/Developer"' "$HOME/.config/agent-workspaces/config.json")
+        clone_root=${clone_root/#\~/$HOME}
+        destination=$(gum input --header="Clone $name into" --value="$clone_root/$name") || continue
+        gum confirm "Clone $name into $destination?" || continue
+        path=$(agent-workspaces catalog clone "$selected" "$destination" --confirmed-by-user) || continue
+        exec workspaces-open "$path" default
+      fi
+      ;;
+  esac
+done

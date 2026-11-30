@@ -25,12 +25,12 @@ brew_prefix=$(brew --prefix)
 wrapper_path="$brew_prefix/opt/coreutils/libexec/gnubin:$brew_prefix/opt/findutils/libexec/gnubin:$brew_prefix/bin:/usr/bin:/bin:/usr/sbin:/sbin:$HOME/.local/bin"
 for name in agent-workspaces; do
   target="$bin_root/$name"
-  printf '#!%s/bin/bash\nexport PATH=%q\nexec %q "$@"\n' "$brew_prefix" "$wrapper_path" "$app_root/bin/$name" >"$target"
+  printf '#!%s/bin/bash\nexport PATH=%q:"$PATH"\nexec %q "$@"\n' "$brew_prefix" "$wrapper_path" "$app_root/bin/$name" >"$target"
   chmod +x "$target"
 done
 for source_file in "$root/compat/portable"/*; do
   target="$bin_root/$(basename "$source_file")"
-  cp "$source_file" "$target"
+  { printf '#!%s/bin/bash\nexport PATH=%q:"$PATH"\n' "$brew_prefix" "$wrapper_path"; tail -n +2 "$source_file"; } >"$target"
   chmod +x "$target"
 done
 "$bin_root/agent-workspaces" migrate

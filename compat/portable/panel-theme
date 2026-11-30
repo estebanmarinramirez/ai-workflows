@@ -1,0 +1,165 @@
+#!/usr/bin/env bash
+# Switch the workspace tmux panel among Omarchy's built-in themes.
+# The names and colours are the stock themes shipped in Omarchy's themes/
+# directory (the manual's basic set). Community themes from the extra
+# registry are not offered here.
+
+set -euo pipefail
+
+basic_themes() {
+  cat <<'EOF'
+catppuccin	dark	#1e1e2e	#cdd6f4	#89b4fa	#45475a	#313244	#cdd6f4
+catppuccin-latte	light	#eff1f5	#4c4f69	#1e66f5	#ccd0da	#dce0e8	#4c4f69
+ethereal	dark	#060B1E	#ffcead	#7d82d9	#252e56	#131a3a	#ffcead
+everforest	dark	#2d353b	#d3c6aa	#7fbbb3	#3d484d	#343f44	#d3c6aa
+flexoki-light	light	#FFFCF0	#100F0F	#205EA6	#CECDC3	#E6E4D9	#100F0F
+gruvbox	dark	#282828	#d4be98	#7daea3	#504945	#3c3836	#d4be98
+hackerman	dark	#0B0C16	#ddf7ff	#82FB9C	#1f253a	#151828	#ddf7ff
+jade-horse	dark	#142620	#dfede5	#8bcbb1	#2b5147	#203b31	#f0faf4
+kanagawa	dark	#1f1f28	#dcd7ba	#dcd7ba	#363646	#223249	#dcd7ba
+last-horizon	dark	#0c0b0c	#FAFCFB	#b59790	#584e51	#0c0b0c	#e2dddc
+lumon	dark	#16242d	#d6e2ee	#8bc9eb	#243d56	#1b2d40	#f2fcff
+lupine	light	#fafafa	#212121	#3264eb	#d0d0d0	#f5f5f5	#000000
+matte-black	dark	#121212	#bebebe	#e68e0d	#2a2a2a	#1e1e1e	#bebebe
+miasma	dark	#222222	#c2c2b0	#78824b	#383838	#2c2c2c	#c2c2b0
+nord	dark	#2e3440	#d8dee9	#81a1c1	#434c5e	#3b4252	#d8dee9
+retro-82	dark	#05182e	#f6dcac	#faa968	#134e5a	#0a2540	#f6dcac
+ristretto	dark	#2c2525	#e6d9db	#f38d70	#403e41	#3d2f2a	#e6d9db
+rose-pine	light	#faf4ed	#575279	#56949f	#dfdad9	#f2e9e1	#575279
+solitude	dark	#101315	#cacccc	#798186	#343d41	#101315	#a5aeb4
+starship	dark	#1c1c1e	#f5f5f7	#ff9f0a	#3a3a3c	#2c2c2e	#ffffff
+tokyo-night	dark	#1a1b26	#a9b1d6	#7aa2f7	#292e42	#24283b	#c0caf5
+vantablack	dark	#000000	#ffffff	#8d8d8d	#1a1a1a	#1a1a1a	#ffffff
+white	light	#ffffff	#000000	#6e6e6e	#c0c0c0	#c0c0c0	#000000
+EOF
+}
+
+theme_file() {
+  printf '%s/agent-workspaces/panel-theme\n' "${XDG_CONFIG_HOME:-$HOME/.config}"
+}
+
+valid_name() {
+  [[ $1 =~ ^[a-z0-9][a-z0-9.+_-]*$ ]]
+}
+
+valid_session() {
+  [[ $1 =~ ^[[:alnum:]_.:@+-]+$ ]]
+}
+
+hex() {
+  [[ $1 =~ ^#[0-9A-Fa-f]{6}$ ]]
+}
+
+lookup() {
+  local name=$1
+  valid_name "$name" || return 1
+  basic_themes | awk -F '\t' -v name="$name" '$1 == name { print; found = 1 } END { exit !found }'
+}
+
+current_name() {
+  local file saved
+  file=$(theme_file)
+  [[ -f $file ]] || return 1
+  saved=$(tr -d '[:space:]' <"$file")
+  lookup "$saved" >/dev/null || return 1
+  printf '%s\n' "$saved"
+}
+
+save_name() {
+  local file
+  file=$(theme_file)
+  mkdir -p "${file%/*}"
+  printf '%s\n' "$1" >"$file"
+}
+
+apply_session() {
+  local session=$1 name=$2
+  local mode background foreground accent selection border cursor
+  valid_session "$session" || { printf 'Refusing session name: %s\n' "$session" >&2; return 1; }
+  IFS=$'\t' read -r name mode background foreground accent selection border cursor < <(lookup "$name") || {
+    printf 'Unknown theme: %s\n' "$name" >&2
+    return 1
+  }
+  for color in "$background" "$foreground" "$accent" "$selection" "$border" "$cursor"; do
+    hex "$color" || { printf 'Theme %s has a colour this panel will not apply.\n' "$name" >&2; return 1; }
+  done
+  # A border that matches the page disappears. Use the selection band instead.
+  [[ $border == "$background" ]] && border=$selection
+  tmux has-session -t "=$session" 2>/dev/null || { printf 'No tmux session: %s\n' "$session" >&2; return 1; }
+  tmux set-option -q -t "$session" @aw_panel_theme "$name"
+  tmux set-option -q -t "$session" status-style "bg=$background,fg=$foreground"
+  tmux set-option -q -t "$session" status-left-style "bg=$accent,fg=$background"
+  tmux set-option -q -t "$session" status-right-style "bg=$background,fg=$foreground"
+  tmux set-option -q -t "$session" message-style "bg=$selection,fg=$foreground"
+  tmux set-option -q -w -t "$session" pane-border-style "fg=$border"
+  tmux set-option -q -w -t "$session" pane-active-border-style "fg=$accent"
+  tmux set-option -q -w -t "$session" window-style "bg=$background,fg=$foreground"
+  tmux set-option -q -w -t "$session" window-active-style "bg=$background,fg=$foreground"
+  tmux set-option -q -t "$session" cursor-colour "$cursor" 2>/dev/null || true
+}
+
+panel_sessions() {
+  tmux list-sessions -F '#{session_name}	#{@aw_role}' 2>/dev/null | awk -F '\t' '$2 == "panel" { print $1 }'
+}
+
+apply_saved() {
+  local session=$1 name
+  name=$(current_name) || return 0
+  apply_session "$session" "$name"
+}
+
+install_binding() {
+  local theme_bin existing true_cmd
+  theme_bin=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+  [[ -x $theme_bin ]] || theme_bin=$(command -v panel-theme || true)
+  [[ -n $theme_bin ]] || return 0
+  existing=$(tmux list-keys -T prefix t 2>/dev/null || true)
+  if [[ -n $existing && $existing != *clock-mode* && $existing != *panel-theme* ]]; then
+    return 0
+  fi
+  true_cmd="display-popup -E -w 68 -h 30 $(printf '%q' "$theme_bin") choose"
+  tmux bind-key -T prefix t if-shell -F '#{==:#{@aw_role},panel}' "$true_cmd" clock-mode
+}
+
+choose() {
+  local session=${1:-} picked current=()
+  if [[ -z $session ]]; then
+    session=$(tmux display-message -p '#S' 2>/dev/null || true)
+  fi
+  if current_name >/dev/null; then
+    current=(--query "$(current_name)")
+  fi
+  picked=$(basic_themes | awk -F '\t' '{ print $1 }' | fzf \
+    --layout=reverse --no-border --info=inline-right --highlight-line \
+    --pointer='›' --prompt='Theme  ' --separator='─' --scrollbar='│' \
+    --header='Omarchy basic themes' "${current[@]}") || return 0
+  lookup "$picked" >/dev/null || return 1
+  save_name "$picked"
+  if [[ -n $session ]] && tmux show-option -qv -t "$session" @aw_role 2>/dev/null | grep -qx panel; then
+    apply_session "$session" "$picked" || true
+  fi
+  while IFS= read -r other; do
+    [[ -n $other && $other != "$session" ]] || continue
+    apply_session "$other" "$picked" || true
+  done < <(panel_sessions)
+  if command -v omarchy-theme-set >/dev/null 2>&1; then
+    omarchy-theme-set "$picked"
+  fi
+}
+
+usage() {
+  printf '%s\n' 'Usage: panel-theme list|show NAME|apply SESSION NAME|apply-saved SESSION|choose [SESSION]|install-binding|current'
+}
+
+cmd=${1:-}
+shift || true
+case "$cmd" in
+  list) basic_themes | awk -F '\t' '{ print $1 }' ;;
+  show) lookup "${1:?theme name}" ;;
+  apply) apply_session "${1:?session}" "${2:?theme name}" ;;
+  apply-saved) apply_saved "${1:?session}" ;;
+  choose) choose "${1:-}" ;;
+  install-binding) install_binding ;;
+  current) current_name ;;
+  *) usage >&2; exit 2 ;;
+esac
