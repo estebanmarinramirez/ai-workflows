@@ -45,14 +45,15 @@ test:
 	./tests/empty-repository
 	./tests/gestures
 	python3 tests/gesture-camera
-	./tests/run
-	./tests/catalog
-	./tests/manager-tree
-	./tests/panel-theme
-	./tests/macos-lock
+	bash ./tests/run
+	bash ./tests/catalog
+	bash ./tests/manager-tree
+	bash ./tests/panel-theme
+	bash ./tests/macos-lock
+	bash ./tests/pillar-mode
 
 check: test
-	bash -n bin/agent-workspaces lib/core.sh packaging/install packaging/migrate packaging/rollback tests/run tests/catalog tests/manager-tree tests/panel-theme tests/macos-lock
+	bash -n bin/agent-workspaces lib/core.sh packaging/install packaging/migrate packaging/rollback tests/run tests/catalog tests/manager-tree tests/panel-theme tests/macos-lock tests/pillar-mode
 ifeq ($(UNAME_S),Darwin)
 	plutil -lint -s compat/macos/dev.agent-workspaces.usage.plist
 endif

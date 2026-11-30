@@ -193,7 +193,13 @@ if [[ -n ${AW_PARENT_TASK_ID:-} ]]; then
   fi
 fi
 seam=${AW_SEAM:-general}
-allowed_paths=$(jq -c --arg seam "$seam" '.seams[$seam].paths // empty' "$HOME/.config/agent-workspaces/config.json")
+config_root="${XDG_CONFIG_HOME:-$HOME/.config}/agent-workspaces"
+repo_seam_file="$config_root/repos/$repo_name.json"
+allowed_paths=''
+if [[ -f $repo_seam_file ]]; then
+  allowed_paths=$(jq -c --arg seam "$seam" '.seams[$seam].paths // empty' "$repo_seam_file" 2>/dev/null || true)
+fi
+[[ -n $allowed_paths ]] || allowed_paths=$(jq -c --arg seam "$seam" '.seams[$seam].paths // empty' "$config_root/config.json")
 [[ -n $allowed_paths ]] || { dispatch_error "Unknown ownership seam: $seam"; exit 1; }
 while IFS= read -r active_state; do
   existing_id=$(jq -r '.id' "$active_state")

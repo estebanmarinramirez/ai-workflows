@@ -1,6 +1,7 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
+config_root="${XDG_CONFIG_HOME:-$HOME/.config}/agent-workspaces"
 data_root="${XDG_DATA_HOME:-$HOME/.local/share}/agent-workspaces"
 shopt -s nullglob
 
@@ -10,6 +11,42 @@ git_common_dir() {
   common=$(git -C "$root" rev-parse --git-common-dir 2>/dev/null) || return 1
   [[ $common == /* ]] || common="$root/$common"
   (cd "$common" && pwd -P)
+}
+
+primary_repository() {
+  local common
+  common=$(git_common_dir "$1") || return 1
+  if [[ $(basename "$common") == .git ]]; then
+    (cd "$(dirname "$common")" && pwd -P)
+  else
+    local top
+    top=$(git -C "$1" rev-parse --show-toplevel 2>/dev/null) || return 1
+    (cd "$top" && pwd -P)
+  fi
+}
+
+discover_pillars() {
+  PILLAR_NAMES=(); PILLAR_PATHS=(); PILLAR_BRANCHES=(); PILLAR_IDS=()
+  local primary common repo_hash pillars_dir entry p_common p_path name branch
+  primary=$(primary_repository "$1" 2>/dev/null) || return 0
+  common=$(git_common_dir "$primary" 2>/dev/null) || return 0
+  repo_hash=$(printf '%s' "$primary" | shasum -a 256 | cut -c1-10)
+  pillars_dir="$(dirname "$primary")/pillars"
+  [[ -d $pillars_dir ]] || return 0
+  for entry in "$pillars_dir"/*; do
+    [[ -d $entry ]] || continue
+    git -C "$entry" rev-parse --is-inside-work-tree >/dev/null 2>&1 || continue
+    p_common=$(git_common_dir "$entry" 2>/dev/null || true)
+    [[ $p_common == "$common" ]] || continue
+    p_path=$(cd "$entry" && pwd -P)
+    name=$(basename "$p_path")
+    branch=$(git -C "$p_path" branch --show-current 2>/dev/null || true)
+    [[ -n $branch ]] || branch="pillar/$name"
+    PILLAR_NAMES+=("$name")
+    PILLAR_PATHS+=("$p_path")
+    PILLAR_BRANCHES+=("$branch")
+    PILLAR_IDS+=("$repo_hash:pillar-$name")
+  done
 }
 
 short_path() {
@@ -93,24 +130,30 @@ live_count() {
 }
 
 render_workspace_manifest() {
-  local manifest=$1 set_root set_name workspace_id role_count live i role provider path branch changes marker has_orchestrator=false
+  local manifest=$1 set_root set_name workspace_id layout_mode role_count live i role provider custom_tree role_profile path branch changes marker has_orchestrator=false
   set_root=$(dirname "$manifest")
   set_name=$(jq -r '.set // empty' "$manifest")
   [[ -n $set_name ]] || set_name=$(basename "$set_root")
   workspace_id=$(jq -r '.workspace_id // empty' "$manifest")
+  layout_mode=$(jq -r '.layout_mode // empty' "$manifest")
   role_count=$(jq -r '(.agents // [])|length' "$manifest")
   [[ -d $set_root/.orchestrator ]] && has_orchestrator=true
   live=$(live_count "$workspace_id")
-  printf '\033[1m▾ %s\033[0m  ·  %s/%s sessions live\n' "$set_name" "$live" "$((role_count + 1))"
+  if [[ $layout_mode == pillar ]]; then
+    printf '\033[1m▾ %s\033[0m  ·  pillar mode  ·  %s/%s sessions live\n' "$set_name" "$live" "$((role_count + 1))"
+  else
+    printf '\033[1m▾ %s\033[0m  ·  %s/%s sessions live\n' "$set_name" "$live" "$((role_count + 1))"
+  fi
   local roles=()
-  mapfile -t roles < <(jq -r '.agents[]? | [.role,.provider] | @tsv' "$manifest")
+  mapfile -t roles < <(jq -r '.agents[]? | [.role,.provider,(.worktree // ""),(.profile // "")] | @tsv' "$manifest")
   for i in "${!roles[@]}"; do
-    IFS=$'\t' read -r role provider <<<"${roles[$i]}"
-    path="$set_root/$role"
+    IFS=$'\t' read -r role provider custom_tree role_profile <<<"${roles[$i]}"
+    path=${custom_tree:-"$set_root/$role"}
     if git -C "$path" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
       branch=$(git -C "$path" branch --show-current 2>/dev/null || true); branch=${branch:-detached}
       changes=$(changed_count "$path")
       [[ $changes == 0 ]] || branch+=" · $changes changed"
+      [[ -z $role_profile ]] || branch+=" · $role_profile"
       if [[ $has_orchestrator == true || $i != $((${#roles[@]} - 1)) ]]; then marker='├─'; else marker='└─'; fi
       printf '  %s %-11s  %-8s  %s\n' "$marker" "$role" "$provider" "$branch"
     else
@@ -118,8 +161,55 @@ render_workspace_manifest() {
       printf '  %s %-11s  %-8s  missing worktree\n' "$marker" "$role" "$provider"
     fi
   done
-  [[ $has_orchestrator == true ]] && printf '  └─ %-11s  %s\n' orchestrator "$(jq -r '.orchestrator_provider // "configured provider"' "$HOME/.config/agent-workspaces/config.json")"
+  [[ $has_orchestrator == true ]] && printf '  └─ %-11s  %s\n' orchestrator "$(jq -r '.orchestrator_provider // "configured provider"' "$config_root/config.json" 2>/dev/null || printf 'configured provider')"
   return 0
+}
+
+sccache_hit_rate() {
+  command -v sccache >/dev/null 2>&1 || return 0
+  sccache --show-stats 2>/dev/null | awk -F '  +' '/Compile requests|[Cc]ache hits rate/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2); line = (line ? line " · " : "") $1 ": " $2 } END { if (line) print line }'
+}
+
+active_task_count() {
+  local wid=$1 count=0 state_file st
+  [[ -n $wid ]] || { printf '0'; return; }
+  for state_file in "$data_root"/*/*/.coordination/*/state.json; do
+    [[ $(jq -r '.workspace_id // empty' "$state_file" 2>/dev/null) == "$wid" ]] || continue
+    st=$(jq -r '.status // empty' "$state_file" 2>/dev/null || true)
+    [[ $st =~ ^(completed|ready_for_pr|draft_pr)$ ]] || ((count+=1))
+  done
+  printf '%s' "$count"
+}
+
+render_pillar_preview() {
+  local repository=$1 pillar_name=$2 primary idx=-1 p_path p_branch p_wid changes state_label hit_rate tasks repo_overlay
+  primary=$(primary_repository "$repository" 2>/dev/null || printf '%s' "$repository")
+  discover_pillars "$primary"
+  for i in "${!PILLAR_NAMES[@]}"; do
+    if [[ ${PILLAR_NAMES[$i]} == "$pillar_name" ]]; then idx=$i; break; fi
+  done
+  ((idx >= 0)) || return 0
+  p_path=${PILLAR_PATHS[$idx]}; p_branch=${PILLAR_BRANCHES[$idx]}; p_wid=${PILLAR_IDS[$idx]}
+  changes=$(changed_count "$p_path")
+  [[ $changes == 0 ]] && state_label=clean || state_label="$changes changed"
+  tasks=$(active_task_count "$p_wid")
+  hit_rate=$(sccache_hit_rate || true)
+  printf '\033[1m%s · pillar/%s\033[0m\n\n' "$(basename "$primary")" "$pillar_name"
+  printf 'Workspace   %s\n' "$p_wid"
+  printf 'Branch      %s\n' "$p_branch"
+  printf 'Location    %s\n' "$(short_path "$p_path")"
+  printf 'State       %s · %s live sessions · %s active tasks\n' "$state_label" "$(live_count "$p_wid")" "$tasks"
+  [[ -z $hit_rate ]] || printf 'sccache     %s\n' "$hit_rate"
+  repo_overlay="$config_root/repos/$(basename "$primary").json"
+  if [[ -f $repo_overlay ]] && jq -e --arg p "$pillar_name" '.seams | has($p)' "$repo_overlay" >/dev/null 2>&1; then
+    local py_env mcp_names
+    py_env=$(jq -r --arg p "$pillar_name" '.seams[$p].python_env // empty' "$repo_overlay")
+    mcp_names=$(jq -r --arg p "$pillar_name" '(.seams[$p].mcp_servers // {} | keys) | join(", ")' "$repo_overlay")
+    [[ -z $mcp_names ]] || printf 'Scoped MCP  %s\n' "$mcp_names"
+    [[ -z $py_env ]] || printf 'Python env  %s\n' "$(short_path "$py_env")"
+  fi
+  printf '\n'
+  render_repository_preview "$primary"
 }
 
 render_repository_preview() {
@@ -129,6 +219,19 @@ render_repository_preview() {
   changes=$(changed_count "$repository")
   printf '\033[1m%s\033[0m\n' "$name"
   printf '%s · %s · %s\n%s\n\n' "$branch" "$([[ $changes == 0 ]] && printf clean || printf '%s changed' "$changes")" "$(short_path "$repository")" "$(git -C "$repository" log -1 --format='%h %s' 2>/dev/null | tr '\t\n' '  ' || true)"
+  discover_pillars "$repository"
+  if ((${#PILLAR_NAMES[@]})); then
+    printf '\033[1mPillars\033[0m\n'
+    last_index=$((${#PILLAR_NAMES[@]} - 1))
+    for worktree_index in "${!PILLAR_NAMES[@]}"; do
+      path=${PILLAR_PATHS[$worktree_index]}; wt_branch=${PILLAR_BRANCHES[$worktree_index]}
+      [[ $worktree_index == "$last_index" ]] && marker='└─' || marker='├─'
+      label=$(changed_count "$path"); [[ $label == 0 ]] && label=clean || label="$label changed"
+      label+=" · $(live_count "${PILLAR_IDS[$worktree_index]}") live"
+      printf '%s %-16s  %-20s  %-22s  %s\n' "$marker" "${PILLAR_NAMES[$worktree_index]}" "$wt_branch" "$label" "$(short_path "$path")"
+    done
+    printf '\n'
+  fi
   read_worktrees "$repository"
   for worktree_index in "${!WORKTREE_PATHS[@]}"; do
     if [[ -d ${WORKTREE_PATHS[$worktree_index]}/.git ]]; then primary_index=$worktree_index; break; fi
@@ -165,7 +268,15 @@ render_repository_preview() {
 }
 
 preview() {
-  local selection=$1 repository_id record repository index path branch head changes label
+  local selection=$1 repository_id record repository index path branch head changes label pillar_name
+  if [[ $selection == pillar:* ]]; then
+    pillar_name=${selection##*:}; repository_id=${selection#pillar:}; repository_id=${repository_id%:*}
+    record=$(agent-workspaces catalog show | jq -c --arg id "$repository_id" '.repositories[] | select(.id==$id)')
+    [[ -n $record ]] || return 0
+    repository=$(jq -r '.local_path // empty' <<<"$record")
+    [[ -n $repository ]] && render_pillar_preview "$repository" "$pillar_name"
+    return 0
+  fi
   if [[ $selection == wt:* ]]; then
     index=${selection##*:}; repository_id=${selection#wt:}; repository_id=${repository_id%:*}
     [[ $index =~ ^[0-9]+$ ]] || return 0
@@ -214,7 +325,18 @@ preview() {
   [[ -n $repository ]] && render_repository_preview "$repository"
 }
 
+if [[ ${1:-} == pillars ]]; then
+  discover_pillars "${2:-$PWD}"
+  for i in "${!PILLAR_NAMES[@]}"; do
+    printf '%s\t%s\t%s\t%s\n' "${PILLAR_NAMES[$i]}" "${PILLAR_PATHS[$i]}" "${PILLAR_BRANCHES[$i]}" "${PILLAR_IDS[$i]}"
+  done
+  exit 0
+fi
 if [[ ${1:-} == preview ]]; then preview "${2:-}"; exit 0; fi
+if [[ ${1:-} == preview-pillar ]]; then
+  render_pillar_preview "${2:?repository}" "${3:?pillar}"
+  exit 0
+fi
 if [[ ${1:-} == preview-set ]]; then
   repository=${2:?repository}; selection=${3:?selection}; index=${selection##*:}
   [[ $index =~ ^[0-9]+$ ]] || exit 0
@@ -227,9 +349,23 @@ for dependency in git jq tmux fzf gum agent-workspaces workspaces-open; do
   command -v "$dependency" >/dev/null 2>&1 || { printf 'Required command is missing: %s\n' "$dependency" >&2; exit 1; }
 done
 
+exec_manifest_or_set() {
+  local manifest=$1 fallback_repo=$2 fallback_set=$3 layout_mode pillar_name saved_repo
+  if [[ -n $manifest && -f $manifest ]]; then
+    layout_mode=$(jq -r '.layout_mode // empty' "$manifest" 2>/dev/null || true)
+    pillar_name=$(jq -r '.pillar // empty' "$manifest" 2>/dev/null || true)
+    saved_repo=$(jq -r '.repository // empty' "$manifest" 2>/dev/null || true)
+    if [[ $layout_mode == pillar && -n $pillar_name ]]; then
+      exec workspaces-open "${saved_repo:-$fallback_repo}" --pillar "$pillar_name"
+    fi
+  fi
+  exec workspaces-open "$fallback_repo" "$fallback_set"
+}
+
 choose_workspace_set() {
   local repository=$1 index manifest providers active selection new_name
   load_workspace_manifests "$repository"
+  CHOSEN_MANIFEST=''
   local set_rows=("__new__"$'\t'"＋ New collaboration set…")
   for index in "${!WORKSPACE_MANIFESTS[@]}"; do
     manifest=${WORKSPACE_MANIFESTS[$index]}
@@ -251,8 +387,30 @@ choose_workspace_set() {
   else
     index=${selection##*:}
     [[ $index =~ ^[0-9]+$ && $index -lt ${#WORKSPACE_MANIFESTS[@]} ]] || return 1
+    CHOSEN_MANIFEST=${WORKSPACE_MANIFESTS[$index]}
     CHOSEN_SET=${WORKSPACE_NAMES[$index]}; CHOSEN_REPOSITORY=${WORKSPACE_REPOSITORIES[$index]}
   fi
+}
+
+choose_pillar() {
+  local repository=$1 primary rows=() idx picked p_preview
+  primary=$(primary_repository "$repository" 2>/dev/null || printf '%s' "$repository")
+  discover_pillars "$primary"
+  ((${#PILLAR_NAMES[@]})) || return 1
+  for idx in "${!PILLAR_NAMES[@]}"; do
+    local p_state
+    p_state=$(changed_count "${PILLAR_PATHS[$idx]}")
+    [[ $p_state == 0 ]] && p_state=clean || p_state="$p_state changed"
+    rows+=("${PILLAR_NAMES[$idx]}"$'\t'"${PILLAR_NAMES[$idx]}  ·  ${PILLAR_BRANCHES[$idx]}  ·  $p_state  ·  $(live_count "${PILLAR_IDS[$idx]}") live")
+  done
+  p_preview=$(printf 'workspaces preview-pillar %q {1}' "$primary")
+  picked=$(printf '%s\n' "${rows[@]}" | fzf \
+    --delimiter=$'\t' --with-nth=2 --accept-nth=1 --layout=reverse --no-border \
+    --info=inline-right --highlight-line --pointer='›' --prompt='Pillar  ' \
+    --separator='─' --scrollbar='│' --header='Choose a pillar checkout (lead: pillar-writer, reviewers: pillar-reader)' \
+    --preview="$p_preview" --preview-window='right,55%,border-left,wrap') || return 1
+  [[ -n $picked ]] || return 1
+  exec workspaces-open "$primary" --pillar "$picked"
 }
 
 open_terminal_here() {
@@ -274,15 +432,38 @@ launch_from_worktree() {
 }
 
 open_repository() {
-  local repository=$1 action selected_set
-  action=$(printf '%s\n' 'Open or create collaboration set' 'Open repository terminal' 'Back' |
+  local repository=$1 action options=()
+  discover_pillars "$repository"
+  ((${#PILLAR_NAMES[@]} == 0)) || options+=('Open pillar cockpit')
+  options+=('Open or create collaboration set' 'Open repository terminal' 'Back')
+  action=$(printf '%s\n' "${options[@]}" |
     gum choose --header="$(basename "$repository") · repository") || return 0
   case "$action" in
+    'Open pillar cockpit')
+      choose_pillar "$repository" || return 0
+      ;;
     'Open or create collaboration set')
       choose_workspace_set "$repository" || return 0
-      exec workspaces-open "$CHOSEN_REPOSITORY" "$CHOSEN_SET"
+      exec_manifest_or_set "${CHOSEN_MANIFEST:-}" "$CHOSEN_REPOSITORY" "$CHOSEN_SET"
       ;;
     'Open repository terminal') open_terminal_here "$repository" ;;
+  esac
+}
+
+open_pillar_entry() {
+  local repository=$1 pillar_name=$2 primary idx=-1 p_path p_branch action
+  primary=$(primary_repository "$repository" 2>/dev/null || printf '%s' "$repository")
+  discover_pillars "$primary"
+  for i in "${!PILLAR_NAMES[@]}"; do
+    if [[ ${PILLAR_NAMES[$i]} == "$pillar_name" ]]; then idx=$i; break; fi
+  done
+  ((idx >= 0)) || return 0
+  p_path=${PILLAR_PATHS[$idx]}; p_branch=${PILLAR_BRANCHES[$idx]}
+  action=$(printf '%s\n' 'Open pillar cockpit' 'Open pillar in terminal' 'Back' |
+    gum choose --header="$(basename "$primary") · $p_branch") || return 0
+  case "$action" in
+    'Open pillar cockpit') exec workspaces-open "$primary" --pillar "$pillar_name" ;;
+    'Open pillar in terminal') open_terminal_here "$p_path" ;;
   esac
 }
 
@@ -331,17 +512,47 @@ append_repository_group() {
     rows+=("$id"$'\t'"   $connector $label")
     [[ -n $repository ]] || continue
 
+    discover_pillars "$repository"
+    declare -A pillar_path_set=()
+    local pi
+    for pi in "${!PILLAR_PATHS[@]}"; do pillar_path_set["${PILLAR_PATHS[$pi]}"]=1; done
+
     read_worktrees "$repository"
     local primary_index=-1 i linked_indices=()
     for i in "${!WORKTREE_PATHS[@]}"; do
       if [[ -d ${WORKTREE_PATHS[$i]}/.git ]]; then primary_index=$i; break; fi
     done
     ((primary_index >= 0)) || { ((${#WORKTREE_PATHS[@]})) && primary_index=0; }
-    for i in "${!WORKTREE_PATHS[@]}"; do [[ $i == "$primary_index" ]] || linked_indices+=("$i"); done
+    for i in "${!WORKTREE_PATHS[@]}"; do
+      [[ $i == "$primary_index" ]] && continue
+      [[ -n ${pillar_path_set[${WORKTREE_PATHS[$i]}]:-} ]] && continue
+      linked_indices+=("$i")
+    done
     load_workspace_manifests "$repository"
-    local group_connector='└─' group_count=0
-    ((${#linked_indices[@]} == 0 || ${#WORKSPACE_MANIFESTS[@]} == 0)) || group_connector='├─'
-    if ((${#linked_indices[@]})); then
+
+    local has_pillars=0 has_trees=0 has_sets=0
+    ((${#PILLAR_NAMES[@]} > 0)) && has_pillars=1
+    ((${#linked_indices[@]} > 0)) && has_trees=1
+    ((${#WORKSPACE_MANIFESTS[@]} > 0)) && has_sets=1
+
+    if ((has_pillars == 1)); then
+      local pillar_group_connector='└─'
+      ((has_trees == 1 || has_sets == 1)) && pillar_group_connector='├─'
+      rows+=("__group_pillars_${id}__"$'\t'"   $spine  $pillar_group_connector Pillars · ${#PILLAR_NAMES[@]}")
+      local p_idx p_conn p_status p_live p_detail
+      for p_idx in "${!PILLAR_NAMES[@]}"; do
+        ((p_idx == ${#PILLAR_NAMES[@]} - 1)) && p_conn='└─' || p_conn='├─'
+        p_status=$(changed_count "${PILLAR_PATHS[$p_idx]}")
+        [[ $p_status == 0 ]] && p_status=clean || p_status="$p_status changed"
+        p_live=$(live_count "${PILLAR_IDS[$p_idx]}")
+        p_detail="${PILLAR_NAMES[$p_idx]} · ${PILLAR_BRANCHES[$p_idx]} · $p_status · $p_live live · $(short_path "${PILLAR_PATHS[$p_idx]}")"
+        rows+=("pillar:$id:${PILLAR_NAMES[$p_idx]}"$'\t'"   $spine     $p_conn $p_detail")
+      done
+    fi
+
+    if ((has_trees == 1)); then
+      local group_connector='└─'
+      ((has_sets == 1)) && group_connector='├─'
       rows+=("__group_tree_${id}__"$'\t'"   $spine  $group_connector Branch worktrees · ${#linked_indices[@]}")
       local tree_index=0 tree_connector path wt_branch head subject status workspace detail
       for i in "${linked_indices[@]}"; do
@@ -358,7 +569,7 @@ append_repository_group() {
         rows+=("wt:$id:$i"$'\t'"   $spine     $tree_connector $detail")
       done
     fi
-    if ((${#WORKSPACE_MANIFESTS[@]})); then
+    if ((has_sets == 1)); then
       rows+=("__group_sets_${id}__"$'\t'"   $spine  └─ Agent workspaces · ${#WORKSPACE_MANIFESTS[@]}")
       local set_index=0 manifest set_label providers active wid
       for set_index in "${!WORKSPACE_MANIFESTS[@]}"; do
@@ -372,8 +583,6 @@ append_repository_group() {
     fi
   done
 }
-
-if [[ ${1:-} == preview ]]; then preview "${2:-}"; exit 0; fi
 
 for dependency in git jq tmux fzf gum agent-workspaces workspaces-open; do
   command -v "$dependency" >/dev/null 2>&1 || { printf 'Required command is missing: %s\n' "$dependency" >&2; exit 1; }
@@ -407,7 +616,7 @@ while :; do
     --delimiter=$'\t' --with-nth=2 --nth=2 --accept-nth=1 \
     --layout=reverse --no-border --info=inline-right --highlight-line \
     --pointer='›' --prompt='Workspaces  ' --separator='─' --scrollbar='│' \
-    --header='Repositories · branches and agent sets grouped as trees · type to filter · Esc closes' \
+    --header='Repositories · pillars, branches, and agent sets grouped as trees · type to filter · Esc closes' \
     --preview='workspaces preview {1}' --preview-window='down,58%,border-top,wrap' \
     --preview-label=' Repository and worktree tree ' \
     --color='bg:-1,bg+:#25313c,fg:#c9d1d9,fg+:#f0f6fc,hl:#79c0ff,hl+:#a5d6ff,prompt:#7ee787,pointer:#f2cc60,border:#30363d,separator:#30363d,scrollbar:#30363d,header:#8b949e') || exit 0
@@ -429,6 +638,12 @@ while :; do
     __sessions__ ) exec tmux list-sessions ;;
     __provider_health__ ) exec agent-workspaces doctor ;;
     __current__ ) exec workspaces-open ;;
+    pillar:* )
+      pillar_name=${selected##*:}; repository_id=${selected#pillar:}; repository_id=${repository_id%:*}
+      record=$(jq -c --arg id "$repository_id" '.repositories[] | select(.id==$id)' <<<"$catalog")
+      repository=$(jq -r '.local_path // empty' <<<"$record")
+      [[ -n $repository ]] && open_pillar_entry "$repository" "$pillar_name"
+      ;;
     wt:* )
       index=${selected##*:}; repository_id=${selected#wt:}; repository_id=${repository_id%:*}
       [[ $index =~ ^[0-9]+$ ]] || continue
@@ -444,7 +659,7 @@ while :; do
       [[ -n $repository ]] || continue
       load_workspace_manifests "$repository"
       ((index < ${#WORKSPACE_MANIFESTS[@]})) || continue
-      exec workspaces-open "${WORKSPACE_REPOSITORIES[$index]}" "${WORKSPACE_NAMES[$index]}"
+      exec_manifest_or_set "${WORKSPACE_MANIFESTS[$index]}" "${WORKSPACE_REPOSITORIES[$index]}" "${WORKSPACE_NAMES[$index]}"
       ;;
     * )
       record=$(jq -c --arg id "$selected" '.repositories[] | select(.id==$id)' <<<"$catalog")
@@ -453,7 +668,7 @@ while :; do
         open_repository "$(jq -r '.local_path' <<<"$record")"
       else
         name=$(jq -r '.name' <<<"$record")
-        clone_root=$(jq -r '.repository_catalog.clone_root // "~/Developer"' "$HOME/.config/agent-workspaces/config.json")
+        clone_root=$(jq -r '.repository_catalog.clone_root // "~/Developer"' "$config_root/config.json")
         clone_root=${clone_root/#\~/$HOME}
         destination=$(gum input --header="Clone $name into" --value="$clone_root/$name") || continue
         gum confirm "Clone $name into $destination?" || continue

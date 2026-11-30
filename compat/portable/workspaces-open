@@ -1,7 +1,56 @@
-#!/bin/bash
+#!/usr/bin/env bash
 set -euo pipefail
 
-repository=${1:-}
+pillar_name=''
+prepare_only=0
+no_attach=0
+positional=()
+
+while (($#)); do
+  case "$1" in
+    --pillar)
+      pillar_name=${2:?pillar name required}
+      shift 2
+      ;;
+    --pillar=*)
+      pillar_name=${1#--pillar=}
+      shift
+      ;;
+    --prepare-only)
+      prepare_only=1
+      shift
+      ;;
+    --no-attach)
+      no_attach=1
+      shift
+      ;;
+    -h|--help)
+      printf 'Usage: workspaces-open [REPOSITORY] [SET_NAME] [--pillar NAME] [--prepare-only] [--no-attach]\n'
+      exit 0
+      ;;
+    --)
+      shift
+      positional+=("$@")
+      break
+      ;;
+    -*)
+      printf 'Unknown option: %s\n' "$1" >&2
+      exit 2
+      ;;
+    *)
+      positional+=("$1")
+      shift
+      ;;
+  esac
+done
+
+repository=${positional[0]:-}
+set_arg=${positional[1]:-}
+if [[ -n $pillar_name && -n $set_arg ]]; then
+  printf 'Cannot combine positional SET_NAME (%s) with --pillar %s.\n' "$set_arg" "$pillar_name" >&2
+  exit 2
+fi
+
 if [[ -z $repository ]]; then
   repository=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)
   if [[ -z $repository ]]; then
@@ -10,54 +59,211 @@ if [[ -z $repository ]]; then
     repository=$(printf '%s\n' "${repositories[@]}" | fzf --scheme=path --prompt='Repository  ') || exit 0
   fi
 fi
-repository=$(git -C "$repository" rev-parse --show-toplevel) || { printf 'Not a Git worktree: %s\n' "$repository" >&2; exit 1; }
-repository=$(cd "$repository" && pwd)
-set_name=${2:-default}; set_slug=$(tr -cs '[:alnum:]_-' '-' <<<"$set_name" | sed 's/^-//;s/-$//')
-repo_hash=$(printf '%s' "$repository" | shasum -a 256 | cut -c1-10)
-repo_name=$(basename "$repository")
-workspace_id="$repo_hash:$set_slug"
-root="${XDG_DATA_HOME:-$HOME/.local/share}/agent-workspaces/$repo_name-$repo_hash/$set_slug"
-mkdir -p "$root/.coordination" "$root/.orchestrator"
-cp "$HOME/.config/agent-workspaces/instructions/ORCHESTRATOR.md" "$root/.orchestrator/AGENTS.md"
-if [[ -f $repository/.git ]]; then
-  # When started inside a linked worktree, use that checkout's current commit
-  # as the base for this independent collaboration set.
-  base=HEAD
-  branch_prefix="agents/$set_slug/$repo_hash"
-else
-  branch_prefix="agents/$set_slug"
-  base=$(git -C "$repository" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || printf 'HEAD')
-fi
+
+repository=$(git -C "$repository" rev-parse --show-toplevel 2>/dev/null) || { printf 'Not a Git worktree: %s\n' "$repository" >&2; exit 1; }
+repository=$(cd "$repository" && pwd -P)
+
+config_home="${XDG_CONFIG_HOME:-$HOME/.config}/agent-workspaces"
+data_home="${XDG_DATA_HOME:-$HOME/.local/share}/agent-workspaces"
+now_iso=$(date --iso-8601=seconds 2>/dev/null || date -Iseconds)
+
 declare -A role_providers=()
+declare -A role_paths=()
+declare -A role_profiles=()
 roles=()
-while IFS=$'\t' read -r role provider; do roles+=("$role"); role_providers["$role"]=$provider; done < <(agent-workspaces provider-slots)
+while IFS=$'\t' read -r role provider; do
+  roles+=("$role")
+  role_providers["$role"]=$provider
+done < <(agent-workspaces provider-slots)
 ((${#roles[@]})) || { printf 'No enabled provider is installed.\n' >&2; exit 1; }
-for role in "${roles[@]}"; do
-  path="$root/$role"; branch="$branch_prefix/$role"
-  if [[ ! -d $path ]]; then
-    git -C "$repository" show-ref --verify --quiet "refs/heads/$branch" && git -C "$repository" worktree add "$path" "$branch" || git -C "$repository" worktree add -b "$branch" "$path" "$base"
+
+resolve_role_profile() {
+  local provider=$1 desired=$2 fallback=$3 manifest="$config_home/providers/$1.json"
+  if [[ -f $manifest ]] && jq -e --arg p "$desired" '.profiles | has($p)' "$manifest" >/dev/null 2>&1; then
+    printf '%s\n' "$desired"
+  else
+    printf '%s\n' "$fallback"
   fi
-done
-providers_json=$(printf '%s\n' "${roles[@]}" | jq -Rsc 'split("\n")|map(select(length>0))')
-agents_json='[]'; for role in "${roles[@]}"; do agents_json=$(jq --arg role "$role" --arg provider "${role_providers[$role]}" '.+[{role:$role,provider:$provider}]' <<<"$agents_json"); done
-jq -n --arg id "$workspace_id" --arg repository "$repository" --arg set "$set_slug" --arg at "$(date --iso-8601=seconds)" --argjson providers "$providers_json" --argjson agents "$agents_json" \
-  '{schema_version:2,workspace_id:$id,repository:$repository,set:$set,profile:"trusted",layout:"tmux",providers:$providers,agents:$agents,created_at:$at,updated_at:$at}' >"$root/workspace.json"
+}
+
+if [[ -n $pillar_name ]]; then
+  [[ $pillar_name =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || { printf 'Invalid pillar name: %s\n' "$pillar_name" >&2; exit 2; }
+  common_dir=$(git -C "$repository" rev-parse --git-common-dir)
+  [[ $common_dir == /* ]] || common_dir="$repository/$common_dir"
+  common_dir=$(cd "$common_dir" && pwd -P)
+  if [[ $(basename "$common_dir") == .git ]]; then
+    repository=$(cd "$(dirname "$common_dir")" && pwd -P)
+  fi
+  pillar_path="$(cd "$(dirname "$repository")" && pwd -P)/pillars/$pillar_name"
+  [[ -d $pillar_path ]] || { printf 'Pillar worktree not found: %s\n' "$pillar_path" >&2; exit 1; }
+  git -C "$pillar_path" rev-parse --is-inside-work-tree >/dev/null 2>&1 || { printf 'Pillar path is not a Git worktree: %s\n' "$pillar_path" >&2; exit 1; }
+  pillar_common=$(git -C "$pillar_path" rev-parse --git-common-dir)
+  [[ $pillar_common == /* ]] || pillar_common="$pillar_path/$pillar_common"
+  pillar_common=$(cd "$pillar_common" && pwd -P)
+  [[ $pillar_common == "$common_dir" ]] || { printf 'Pillar worktree %s does not belong to %s\n' "$pillar_path" "$repository" >&2; exit 1; }
+  pillar_path=$(cd "$pillar_path" && pwd -P)
+  pillar_branch=$(git -C "$pillar_path" branch --show-current 2>/dev/null || true)
+  [[ -n $pillar_branch ]] || pillar_branch="pillar/$pillar_name"
+
+  set_slug="pillar-$pillar_name"
+  repo_hash=$(printf '%s' "$repository" | shasum -a 256 | cut -c1-10)
+  repo_name=$(basename "$repository")
+  workspace_id="$repo_hash:$set_slug"
+  root="$data_home/$repo_name-$repo_hash/$set_slug"
+  mkdir -p "$root/.coordination" "$root/.orchestrator"
+  [[ ! -f $config_home/instructions/ORCHESTRATOR.md ]] || cp "$config_home/instructions/ORCHESTRATOR.md" "$root/.orchestrator/AGENTS.md"
+
+  providers_json=$(printf '%s\n' "${roles[@]}" | jq -Rsc 'split("\n")|map(select(length>0))')
+  agents_json='[]'
+  for ((idx=0; idx<${#roles[@]}; idx++)); do
+    role=${roles[$idx]}
+    provider=${role_providers[$role]}
+    if ((idx == 0)); then
+      assignment_role=lead
+      resolved_profile=$(resolve_role_profile "$provider" pillar-writer trusted)
+    elif ((idx == 1)); then
+      assignment_role=reviewer
+      resolved_profile=$(resolve_role_profile "$provider" pillar-reader safe)
+    else
+      assignment_role=verifier
+      resolved_profile=$(resolve_role_profile "$provider" pillar-reader safe)
+    fi
+    role_paths["$role"]=$pillar_path
+    role_profiles["$role"]=$resolved_profile
+    agents_json=$(jq \
+      --arg role "$role" \
+      --arg provider "$provider" \
+      --arg assignment_role "$assignment_role" \
+      --arg worktree "$pillar_path" \
+      --arg branch "$pillar_branch" \
+      --arg profile "$resolved_profile" \
+      '. + [{role:$role,provider:$provider,assignment_role:$assignment_role,worktree:$worktree,branch:$branch,profile:$profile}]' \
+      <<<"$agents_json")
+  done
+
+  repo_overlay="$config_home/repos/$repo_name.json"
+  seam_name=general
+  allowed_paths='["**"]'
+  mcp_servers='{}'
+  python_env='null'
+  if [[ -f $repo_overlay ]] && jq -e --arg p "$pillar_name" '.seams | has($p)' "$repo_overlay" >/dev/null 2>&1; then
+    seam_name=$pillar_name
+    allowed_paths=$(jq -c --arg p "$pillar_name" '.seams[$p].paths // ["**"]' "$repo_overlay")
+    mcp_servers=$(jq -c --arg p "$pillar_name" '.seams[$p].mcp_servers // {}' "$repo_overlay")
+    python_env=$(jq -c --arg p "$pillar_name" '.seams[$p].python_env // .python_envs[$p] // null' "$repo_overlay")
+  elif [[ -f $config_home/config.json ]] && jq -e --arg p "$pillar_name" '.seams | has($p)' "$config_home/config.json" >/dev/null 2>&1; then
+    seam_name=$pillar_name
+    allowed_paths=$(jq -c --arg p "$pillar_name" '.seams[$p].paths // ["**"]' "$config_home/config.json")
+  fi
+
+  created_at=$now_iso
+  if [[ -f $root/workspace.json ]]; then
+    created_at=$(jq -r --arg now "$now_iso" '.created_at // $now' "$root/workspace.json" 2>/dev/null || printf '%s' "$now_iso")
+  fi
+  lead_role=${roles[0]}
+  lead_profile=${role_profiles[$lead_role]}
+
+  jq -n \
+    --arg id "$workspace_id" \
+    --arg repository "$repository" \
+    --arg set "$set_slug" \
+    --arg pillar "$pillar_name" \
+    --arg pillar_path "$pillar_path" \
+    --arg pillar_branch "$pillar_branch" \
+    --arg seam "$seam_name" \
+    --arg lead "$lead_role" \
+    --arg profile "$lead_profile" \
+    --arg created_at "$created_at" \
+    --arg updated_at "$now_iso" \
+    --argjson allowed_paths "$allowed_paths" \
+    --argjson mcp_servers "$mcp_servers" \
+    --argjson python_env "$python_env" \
+    --argjson providers "$providers_json" \
+    --argjson agents "$agents_json" \
+    '{schema_version:2,workspace_id:$id,repository:$repository,set:$set,layout_mode:"pillar",pillar:$pillar,pillar_path:$pillar_path,pillar_branch:$pillar_branch,seam:$seam,allowed_paths:$allowed_paths,mcp_servers:$mcp_servers,python_env:$python_env,lead:$lead,profile:$profile,layout:"tmux",providers:$providers,agents:$agents,created_at:$created_at,updated_at:$updated_at}' \
+    >"$root/workspace.json"
+else
+  set_name=${set_arg:-default}
+  set_slug=$(tr -cs '[:alnum:]_-' '-' <<<"$set_name" | sed 's/^-//;s/-$//')
+  repo_hash=$(printf '%s' "$repository" | shasum -a 256 | cut -c1-10)
+  repo_name=$(basename "$repository")
+  workspace_id="$repo_hash:$set_slug"
+  root="$data_home/$repo_name-$repo_hash/$set_slug"
+  mkdir -p "$root/.coordination" "$root/.orchestrator"
+  [[ ! -f $config_home/instructions/ORCHESTRATOR.md ]] || cp "$config_home/instructions/ORCHESTRATOR.md" "$root/.orchestrator/AGENTS.md"
+  if [[ -f $repository/.git ]]; then
+    # When started inside a linked worktree, use that checkout's current commit
+    # as the base for this independent collaboration set.
+    base=HEAD
+    branch_prefix="agents/$set_slug/$repo_hash"
+  else
+    branch_prefix="agents/$set_slug"
+    base=$(git -C "$repository" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null || printf 'HEAD')
+  fi
+  for role in "${roles[@]}"; do
+    path="$root/$role"; branch="$branch_prefix/$role"
+    if [[ ! -d $path ]]; then
+      git -C "$repository" show-ref --verify --quiet "refs/heads/$branch" && git -C "$repository" worktree add "$path" "$branch" || git -C "$repository" worktree add -b "$branch" "$path" "$base"
+    fi
+    role_paths["$role"]=$path
+    role_profiles["$role"]=trusted
+  done
+  providers_json=$(printf '%s\n' "${roles[@]}" | jq -Rsc 'split("\n")|map(select(length>0))')
+  agents_json='[]'
+  for role in "${roles[@]}"; do
+    agents_json=$(jq --arg role "$role" --arg provider "${role_providers[$role]}" '.+[{role:$role,provider:$provider}]' <<<"$agents_json")
+  done
+  jq -n \
+    --arg id "$workspace_id" \
+    --arg repository "$repository" \
+    --arg set "$set_slug" \
+    --arg at "$now_iso" \
+    --argjson providers "$providers_json" \
+    --argjson agents "$agents_json" \
+    '{schema_version:2,workspace_id:$id,repository:$repository,set:$set,profile:"trusted",layout:"tmux",providers:$providers,agents:$agents,created_at:$at,updated_at:$at}' \
+    >"$root/workspace.json"
+fi
+
+if ((prepare_only == 1)); then
+  printf 'Workspace: %s\nRoot: %s\n' "$workspace_id" "$root"
+  printf 'Worktrees:\n'
+  for role in "${roles[@]}"; do
+    printf '  %-12s %-14s %s\n' "$role" "${role_profiles[$role]}" "${role_paths[$role]}"
+  done
+  printf 'Orchestrator: %s\n' "$root/.orchestrator"
+  exit 0
+fi
+
 for role in "${roles[@]}"; do
-  session="aw-$repo_hash-$repo_name-$set_slug-$role"; path="$root/$role"
+  session="aw-$repo_hash-$repo_name-$set_slug-$role"
+  path=${role_paths[$role]}
+  role_profile=${role_profiles[$role]}
   if ! tmux has-session -t "$session" 2>/dev/null; then
     provider=${role_providers[$role]}
     if [[ -f $root/.coordination/agents.json ]] && jq -e --arg role "$role" 'any(.requests[]; .slot==$role and (.phase=="ready" or .phase=="launching" or .phase=="awaiting_ack"))' "$root/.coordination/agents.json" >/dev/null; then continue; fi
     provider=$(agent-workspaces role-provider "$provider" "$role" "$workspace_id")
-    command=$(agent-workspaces provider-command "$provider" fresh trusted '' '' "$role" "$workspace_id")
-    tmux new-session -d -s "$session" -c "$path" bash -lc "$command; exec bash"
+    command=$(agent-workspaces provider-command "$provider" fresh "$role_profile" '' '' "$role" "$workspace_id")
+    env_prefix="AW_WORKSPACE_ID=$(printf %q "$workspace_id")"
+    if [[ -n $pillar_name ]]; then
+      env_prefix+=" AW_PILLAR=$(printf %q "$pillar_name")"
+      py_env_val=$(jq -r '.python_env // empty' "$root/workspace.json" 2>/dev/null || true)
+      [[ -z $py_env_val ]] || env_prefix+=" AW_PYTHON_ENV=$(printf %q "$py_env_val")"
+    fi
+    tmux new-session -d -s "$session" -c "$path" bash -lc "$env_prefix $command; exec bash"
     tmux set-option -q -t "$session" @aw_workspace_id "$workspace_id"
     tmux set-option -q -t "$session" @aw_role "$role"
     tmux set-option -q -t "$session" @aw_provider "$provider"
+    tmux set-option -q -t "$session" @aw_profile "$role_profile"
     tmux set-option -q -t "$session" @aw_repository "$repository"
     tmux set-option -q -t "$session" @aw_set "$set_slug"
+    if [[ -n $pillar_name ]]; then
+      tmux set-option -q -t "$session" @aw_layout_mode pillar
+      tmux set-option -q -t "$session" @aw_pillar "$pillar_name"
+    fi
   fi
 done
-orchestrator_provider=$(jq -r '.orchestrator_provider // "codex"' "$HOME/.config/agent-workspaces/config.json")
+
+orchestrator_provider=$(jq -r '.orchestrator_provider // "codex"' "$config_home/config.json")
 agent-workspaces available-providers | grep -qx "$orchestrator_provider" || orchestrator_provider=${role_providers[${roles[0]}]}
 session="aw-$repo_hash-$repo_name-$set_slug-orchestrator"
 if ! tmux has-session -t "$session" 2>/dev/null; then
@@ -72,13 +278,19 @@ if ! tmux has-session -t "$session" 2>/dev/null; then
   tmux set-option -q -t "$session" @aw_workspace_id "$workspace_id"
   tmux set-option -q -t "$session" @aw_role orchestrator
   tmux set-option -q -t "$session" @aw_provider "$orchestrator_provider"
+  tmux set-option -q -t "$session" @aw_profile trusted
   tmux set-option -q -t "$session" @aw_repository "$repository"
   tmux set-option -q -t "$session" @aw_set "$set_slug"
+  if [[ -n $pillar_name ]]; then
+    tmux set-option -q -t "$session" @aw_layout_mode pillar
+    tmux set-option -q -t "$session" @aw_pillar "$pillar_name"
+  fi
 fi
+
 agent-workspaces monitor-start "$workspace_id"
 printf 'Workspace: %s\nRoot: %s\n' "$workspace_id" "$root"
 printf 'Worktrees:\n'
-for role in "${roles[@]}"; do printf '  %-12s %s\n' "$role" "$root/$role"; done
+for role in "${roles[@]}"; do printf '  %-12s %-14s %s\n' "$role" "${role_profiles[$role]}" "${role_paths[$role]}"; done
 printf 'Orchestrator: %s\n' "$root/.orchestrator"
 
 if [[ $(uname -s) == Darwin ]]; then
@@ -117,7 +329,7 @@ if [[ $(uname -s) == Darwin ]]; then
       tmux select-pane -t "$pane_id" -T "${panel_roles[$index]}"
       panel_panes+=("$pane_id")
     done
-    tmux select-pane -t "${panel_panes[3]}"
+    tmux select-pane -t "${panel_panes[$((${#panel_panes[@]} - 1))]}"
   fi
 
   theme_bin="$(cd "$(dirname "$0")" && pwd)/panel-theme"
@@ -127,11 +339,13 @@ if [[ $(uname -s) == Darwin ]]; then
     tmux set-option -q -t "$panel_session" status-right 'Ctrl-a t theme · arrows · d detach'
   fi
 
+  ((no_attach == 1)) && exit 0
   if [[ -n ${TMUX:-} ]]; then
     tmux switch-client -t "$panel_session"
   else
     exec tmux attach-session -t "$panel_session"
   fi
 else
+  ((no_attach == 1)) && exit 0
   exec tmux attach-session -t "$session"
 fi

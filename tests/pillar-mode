@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+fixture=$(mktemp -d)
+trap 'rm -rf "$fixture"' EXIT
+
+export HOME="$fixture/home"
+export XDG_CONFIG_HOME="$fixture/config"
+export XDG_DATA_HOME="$fixture/data"
+export XDG_STATE_HOME="$fixture/state"
+mkdir -p "$HOME" "$XDG_CONFIG_HOME/agent-workspaces/providers" "$XDG_CONFIG_HOME/agent-workspaces/repos" \
+  "$XDG_CONFIG_HOME/agent-workspaces/instructions" "$XDG_CONFIG_HOME/agent-workspaces/templates"
+
+cp "$root/config/config.json" "$XDG_CONFIG_HOME/agent-workspaces/config.json"
+cp "$root/config/protocol.md" "$XDG_CONFIG_HOME/agent-workspaces/protocol.md"
+cp "$root/config/providers"/*.json "$XDG_CONFIG_HOME/agent-workspaces/providers/"
+cp "$root/config/instructions"/*.md "$XDG_CONFIG_HOME/agent-workspaces/instructions/"
+cp "$root/config/templates"/*.json "$XDG_CONFIG_HOME/agent-workspaces/templates/"
+cp "$root/config/repos/trading-system.json" "$XDG_CONFIG_HOME/agent-workspaces/repos/trading-system.json"
+
+# Stub provider CLIs, tmux, and launchctl so no live user sessions are touched.
+stub_bin="$fixture/bin"
+mkdir -p "$stub_bin"
+for provider in claude codex grok; do
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$stub_bin/$provider"
+  chmod +x "$stub_bin/$provider"
+done
+
+cat >"$stub_bin/agent-workspaces" <<EOF
+#!/usr/bin/env bash
+export AW_LIB="$root/lib/core.sh"
+exec "$root/bin/agent-workspaces" "\$@"
+EOF
+chmod +x "$stub_bin/agent-workspaces"
+
+cat >"$stub_bin/launchctl" <<'EOF'
+#!/usr/bin/env bash
+printf 'launchctl %s\n' "$*" >>"$TMUX_LOG"
+exit 0
+EOF
+chmod +x "$stub_bin/launchctl"
+
+cat >"$stub_bin/tmux" <<'EOF'
+#!/usr/bin/env bash
+printf 'tmux %s\n' "$*" >>"$TMUX_LOG"
+case "$1" in
+  has-session)
+    exit 1
+    ;;
+  new-session|split-window)
+    if [[ " $* " == *" -P "* ]]; then
+      printf '%%1\n'
+    fi
+    exit 0
+    ;;
+esac
+exit 0
+EOF
+chmod +x "$stub_bin/tmux"
+
+export PATH="$stub_bin:$PATH"
+export TMUX_LOG="$fixture/tmux.log"
+: >"$TMUX_LOG"
+
+# Create primary checkout and two sibling pillar worktrees matching Hydrogen layout.
+workspace_parent="$fixture/in-review"
+repo="$workspace_parent/trading-system"
+pillars_dir="$workspace_parent/pillars"
+mkdir -p "$repo" "$pillars_dir"
+
+git init -q --initial-branch=main "$repo"
+git -C "$repo" config user.name "Pillar Test"
+git -C "$repo" config user.email "pillar@example.invalid"
+printf 'workspace = true\n' >"$repo/Cargo.toml"
+git -C "$repo" add Cargo.toml
+git -C "$repo" commit -qm "initial commit"
+
+git -C "$repo" worktree add -q -b pillar/spark "$pillars_dir/spark" HEAD
+git -C "$repo" worktree add -q -b pillar/execution "$pillars_dir/execution" HEAD
+
+repo_canonical=$(cd "$repo" && pwd -P)
+spark_canonical=$(cd "$pillars_dir/spark" && pwd -P)
+repo_hash=$(printf '%s' "$repo_canonical" | shasum -a 256 | cut -c1-10)
+expected_wid="$repo_hash:pillar-spark"
+
+# 1. Verify automatic sibling ../pillars/* discovery in agent-workspaces and portable workspaces
+discovered_json=$("$stub_bin/agent-workspaces" pillars "$repo" --json)
+test "$(jq 'length' <<<"$discovered_json")" -eq 2
+test "$(jq -r '.[] | select(.pillar=="spark") | .workspace_id' <<<"$discovered_json")" = "$expected_wid"
+test "$(jq -r '.[] | select(.pillar=="spark") | .branch' <<<"$discovered_json")" = "pillar/spark"
+test "$(jq -r '.[] | select(.pillar=="spark") | .has_seam' <<<"$discovered_json")" = "true"
+
+portable_pillars=$("$root/compat/portable/workspaces" pillars "$repo")
+grep -q "^spark	$spark_canonical	pillar/spark	$expected_wid$" <<<"$portable_pillars"
+grep -q "^execution	" <<<"$portable_pillars"
+
+preview_out=$("$root/compat/portable/workspaces" preview-pillar "$repo" spark)
+grep -q "pillar/spark" <<<"$preview_out"
+grep -q "llm-lab" <<<"$preview_out"
+
+# 2. Verify per-repo seam overrides loaded from ~/.config/agent-workspaces/repos/trading-system.json
+seams_json=$("$stub_bin/agent-workspaces" seams "$repo" --json)
+for p in platform research ml spark data ledger execution strategies experience shared general; do
+  jq -e --arg p "$p" 'has($p)' <<<"$seams_json" >/dev/null
+done
+jq -e '.spark.paths | index("crates/spark/**") != null' <<<"$seams_json" >/dev/null
+
+# 3. Verify workspaces-open --pillar spark creates ZERO extra git worktrees and generates valid manifest
+worktrees_before=$(git -C "$repo" worktree list --porcelain | awk '$1=="worktree"{c++} END{print c+0}')
+test "$worktrees_before" -eq 3
+
+"$root/compat/portable/workspaces-open" "$repo" --pillar spark --no-attach >/dev/null
+
+worktrees_after=$(git -C "$repo" worktree list --porcelain | awk '$1=="worktree"{c++} END{print c+0}')
+test "$worktrees_after" -eq "$worktrees_before"
+
+set_root="$XDG_DATA_HOME/agent-workspaces/trading-system-$repo_hash/pillar-spark"
+manifest="$set_root/workspace.json"
+test -f "$manifest"
+
+# Ensure zero persistent worker checkouts were created under set_root
+extra_dirs=$(find "$set_root" -mindepth 1 -maxdepth 1 -type d ! -name '.coordination' ! -name '.orchestrator' | wc -l | tr -d ' ')
+test "$extra_dirs" -eq 0
+
+test "$(jq -r '.workspace_id' "$manifest")" = "$expected_wid"
+test "$(jq -r '.layout_mode' "$manifest")" = "pillar"
+test "$(jq -r '.pillar' "$manifest")" = "spark"
+test "$(jq -r '.pillar_path' "$manifest")" = "$spark_canonical"
+test "$(jq -r '.pillar_branch' "$manifest")" = "pillar/spark"
+test "$(jq -r '.seam' "$manifest")" = "spark"
+test "$(jq -r '.python_env' "$manifest")" = "/Users/hyper-dev/Developer/ml-envs/llm-lab"
+
+test "$(jq -r '.agents[0].assignment_role + ":" + .agents[0].profile + ":" + .agents[0].worktree' "$manifest")" = "lead:pillar-writer:$spark_canonical"
+test "$(jq -r '.agents[1].assignment_role + ":" + .agents[1].profile + ":" + .agents[1].worktree' "$manifest")" = "reviewer:pillar-reader:$spark_canonical"
+test "$(jq -r '.agents[2].assignment_role + ":" + .agents[2].profile + ":" + .agents[2].worktree' "$manifest")" = "verifier:pillar-reader:$spark_canonical"
+
+grep -q "@aw_profile pillar-writer" "$TMUX_LOG"
+grep -q "@aw_profile pillar-reader" "$TMUX_LOG"
+grep -q -- "-c $spark_canonical" "$TMUX_LOG"
+
+# 4. Verify aw_provider_command enforces pillar-writer on lead and pillar-reader on reviewer/verifier
+lead_role=$(jq -r '.agents[0].role' "$manifest")
+reviewer_role=$(jq -r '.agents[1].role' "$manifest")
+verifier_role=$(jq -r '.agents[2].role' "$manifest")
+lead_provider=$(jq -r '.agents[0].provider' "$manifest")
+reviewer_provider=$(jq -r '.agents[1].provider' "$manifest")
+verifier_provider=$(jq -r '.agents[2].provider' "$manifest")
+
+lead_cmd=$("$stub_bin/agent-workspaces" provider-command "$lead_provider" fresh trusted '' '' "$lead_role" "$expected_wid")
+reviewer_cmd=$("$stub_bin/agent-workspaces" provider-command "$reviewer_provider" fresh trusted '' '' "$reviewer_role" "$expected_wid")
+verifier_cmd=$("$stub_bin/agent-workspaces" provider-command "$verifier_provider" fresh trusted '' '' "$verifier_role" "$expected_wid")
+
+[[ $lead_cmd == *"acceptEdits"* || $lead_cmd == *"workspace-write"* ]]
+[[ $reviewer_cmd == *"read-only"* || $reviewer_cmd == *"disallowed"* ]]
+[[ $verifier_cmd == *"read-only"* || $verifier_cmd == *"disallowed"* ]]
+
+# 5. Verify profile fallback when pillar-writer / pillar-reader are absent from a provider manifest
+codex_manifest="$XDG_CONFIG_HOME/agent-workspaces/providers/codex.json"
+cp "$codex_manifest" "$fixture/codex.backup.json"
+jq 'del(.profiles["pillar-writer"], .profiles["pillar-reader"])' "$fixture/codex.backup.json" >"$codex_manifest"
+
+fallback_lead=$("$stub_bin/agent-workspaces" provider-command codex fresh trusted '' '' lead "$expected_wid")
+fallback_reviewer=$("$stub_bin/agent-workspaces" provider-command codex fresh trusted '' '' reviewer "$expected_wid")
+[[ $fallback_lead == *"--approve-for-me"* ]]
+[[ $fallback_reviewer == *"--ask-for-approval"* && $fallback_reviewer != *"--approve-for-me"* ]]
+cp "$fixture/codex.backup.json" "$codex_manifest"
+
+# 6. Verify dispatch --pillar spark --prepare-only stages task with per-repo seam and pillar worktree
+staged_json=$(cd "$spark_canonical" && "$stub_bin/agent-workspaces" dispatch --pillar spark --template feature --lead "$lead_role" --objective "Verify spark pillar dispatch" --prepare-only)
+staged_task=$(jq -r '.task' <<<"$staged_json")
+test -f "$staged_task/state.json"
+test "$(jq -r '.seam' "$staged_task/state.json")" = "spark"
+jq -e '.allowed_paths | index("crates/spark/**") != null' "$staged_task/state.json" >/dev/null
+test "$(jq -r --arg r "$lead_role" '.roles[$r].worktree' "$staged_task/state.json")" = "$spark_canonical"
+
+printf 'ok - pillar-mode manifest, zero extra worktrees, per-repo seams, and pillar-reader profiles verified\n'

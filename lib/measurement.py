@@ -329,6 +329,31 @@ def report(task):
                              'Verifier executes trusted local code in a separate checkout, not an OS sandbox.'])
 
 
+def effective_seams(config_path, config, repository):
+    seams = dict(config.get('seams', {}))
+    repo_path = Path(repository)
+    candidates = [repo_path.name]
+    if repo_path.exists():
+        try:
+            common = Path(git(repo_path, 'rev-parse', '--git-common-dir'))
+            if not common.is_absolute():
+                common = (repo_path / common).resolve()
+            else:
+                common = common.resolve()
+            if common.name == '.git' and common.parent.name not in candidates:
+                candidates.append(common.parent.name)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for name in candidates:
+        overlay_file = config_path.parent / 'repos' / (name + '.json')
+        if overlay_file.is_file():
+            overlay = read(overlay_file)
+            if isinstance(overlay.get('seams'), dict):
+                seams.update(overlay['seams'])
+            break
+    return seams
+
+
 def stage(workspace, role, template, objective, seam='general', difficulty='standard'):
     """Prepare work from saved workspace metadata without requiring live agents."""
     data, _, config_path = telemetry.roots()
@@ -340,7 +365,8 @@ def stage(workspace, role, template, objective, seam='general', difficulty='stan
     if not re.fullmatch(r'[a-zA-Z0-9_-]+', template): raise ValueError('invalid template ID')
     template_doc = read(config_path.parent / 'templates' / (template + '.json'))
     if not template_doc or not objective.strip(): raise ValueError('template and objective required')
-    if seam not in config.get('seams', {}) or difficulty not in ('simple', 'standard', 'complex'):
+    seams = effective_seams(config_path, config, manifest['repository'])
+    if seam not in seams or difficulty not in ('simple', 'standard', 'complex'):
         raise ValueError('invalid ownership seam or difficulty')
     active = read(root / '.coordination/agents.json').get('active', {})
     roles = {}
@@ -351,6 +377,17 @@ def stage(workspace, role, template, objective, seam='general', difficulty='stan
             provider = next((p for p in config.get('providers', []) if tree.name == p or tree.name.startswith(p + '-')), None)
         if provider is None: continue
         roles[tree.name] = dict(provider=provider, worktree=str(tree.resolve()), state='dispatched' if tree.name == role else 'deferred')
+    if not roles and manifest.get('layout_mode') == 'pillar':
+        default_tree = manifest.get('pillar_path') or ''
+        for agent in manifest.get('agents', []):
+            slot = agent.get('role')
+            if not slot: continue
+            provider = active.get(slot, {}).get('provider') or agent.get('provider')
+            worktree_str = agent.get('worktree') or default_tree
+            if not provider or not worktree_str: continue
+            tree_path = Path(worktree_str)
+            if not (tree_path / '.git').exists(): continue
+            roles[slot] = dict(provider=provider, worktree=str(tree_path.resolve()), state='dispatched' if slot == role else 'deferred')
     if role not in roles: raise ValueError('lead must identify an existing worker checkout')
     task = root / '.coordination' / ('prepared-' + uuid.uuid4().hex[:16])
     task.mkdir(parents=True, mode=0o700)
@@ -374,7 +411,7 @@ def stage(workspace, role, template, objective, seam='general', difficulty='stan
            parent_id='', issue='', pr={}, updated_at=now(),
            gates={key: False for key in ('triage_approved', 'execution_approved', 'integration_approved', 'pr_prepared', 'pr_approved')},
            transitions=[], delivery=dict(mode='quota-aware', continue_while_capacity_remains=True, repair_round=0),
-           seam=seam, allowed_paths=config['seams'][seam]['paths'], routing={'difficulty':difficulty},
+           seam=seam, allowed_paths=seams[seam]['paths'], routing={'difficulty':difficulty},
            template_id=template, template_version=template_doc['schema_version'], profile=manifest.get('profile', 'trusted'), created_at=now()))
     return {'status': 'prepared', 'task': str(task), 'roles': list(roles)}
 

@@ -33,7 +33,86 @@ APPLESCRIPT
   fi
 }
 aw_valid_state() { [[ $1 =~ ^(deferred|dispatched|in_progress|blocked|completed)$ ]]; }
-aw_valid_profile() { [[ $1 =~ ^(safe|trusted|yolo)$ ]]; }
+aw_valid_profile() { [[ $1 =~ ^(safe|trusted|yolo|pillar-writer|pillar-reader)$ ]]; }
+
+aw_primary_repository() {
+  local target=${1:-$PWD} top common
+  top=$(git -C "$target" rev-parse --show-toplevel 2>/dev/null) || return 1
+  common=$(git -C "$top" rev-parse --git-common-dir 2>/dev/null) || return 1
+  [[ $common == /* ]] || common="$top/$common"
+  common=$(cd "$common" 2>/dev/null && pwd -P) || return 1
+  if [[ $(basename "$common") == .git ]]; then
+    (cd "$(dirname "$common")" 2>/dev/null && pwd -P)
+  else
+    (cd "$top" 2>/dev/null && pwd -P)
+  fi
+}
+
+aw_repo_config_file() {
+  local target=${1:-} name candidate primary
+  [[ -n $target ]] || return 1
+  name=$(basename "$target")
+  candidate="$AW_CONFIG_HOME/repos/$name.json"
+  if [[ -f $candidate ]]; then
+    printf '%s\n' "$candidate"
+    return 0
+  fi
+  if [[ -d $target ]]; then
+    primary=$(aw_primary_repository "$target" 2>/dev/null || true)
+    if [[ -n $primary ]]; then
+      candidate="$AW_CONFIG_HOME/repos/$(basename "$primary").json"
+      if [[ -f $candidate ]]; then
+        printf '%s\n' "$candidate"
+        return 0
+      fi
+    fi
+  fi
+  return 1
+}
+
+aw_seams_json() {
+  local target=${1:-} repo_path='' repo_cfg='' root=''
+  if [[ -n $target ]]; then
+    if [[ -d $target ]]; then
+      repo_path=$target
+    elif root=$(aw_workspace_root "$target" 2>/dev/null) && [[ -f $root/workspace.json ]]; then
+      repo_path=$(jq -r '.repository // empty' "$root/workspace.json" 2>/dev/null || true)
+    else
+      repo_path=$target
+    fi
+  fi
+  repo_cfg=$(aw_repo_config_file "$repo_path" 2>/dev/null || true)
+  if [[ -n $repo_cfg && -f $repo_cfg ]]; then
+    jq -cs '(.[0].seams // {}) + (.[1].seams // {})' "$AW_CONFIG_FILE" "$repo_cfg"
+  else
+    jq -c '.seams // {}' "$AW_CONFIG_FILE"
+  fi
+}
+
+aw_discover_pillars() {
+  local target=${1:-$PWD} primary common repo_hash pillars_dir entry p_common p_path name branch
+  primary=$(aw_primary_repository "$target" 2>/dev/null) || return 1
+  common=$(git -C "$primary" rev-parse --git-common-dir 2>/dev/null) || return 1
+  [[ $common == /* ]] || common="$primary/$common"
+  common=$(cd "$common" && pwd -P)
+  repo_hash=$(printf '%s' "$primary" | shasum -a 256 | cut -c1-10)
+  pillars_dir="$(dirname "$primary")/pillars"
+  [[ -d $pillars_dir ]] || return 0
+  for entry in "$pillars_dir"/*; do
+    [[ -d $entry ]] || continue
+    git -C "$entry" rev-parse --is-inside-work-tree >/dev/null 2>&1 || continue
+    p_common=$(git -C "$entry" rev-parse --git-common-dir 2>/dev/null || true)
+    [[ -n $p_common ]] || continue
+    [[ $p_common == /* ]] || p_common="$entry/$p_common"
+    p_common=$(cd "$p_common" 2>/dev/null && pwd -P || true)
+    [[ $p_common == "$common" ]] || continue
+    p_path=$(cd "$entry" && pwd -P)
+    name=$(basename "$p_path")
+    branch=$(git -C "$p_path" branch --show-current 2>/dev/null || true)
+    branch=${branch:-"pillar/$name"}
+    printf '%s\t%s\t%s\t%s:pillar-%s\n' "$name" "$p_path" "$branch" "$repo_hash" "$name"
+  done
+}
 
 aw_provider_available() {
   local provider=$1 manifest="$AW_PROVIDER_HOME/$1.json" executable enabled
@@ -212,15 +291,45 @@ aw_provider_command() {
   provider=$(jq -r --arg provider "$provider" '.provider // $provider' <<<"$selection")
   local manifest="$AW_PROVIDER_HOME/$provider.json"
   [[ -f $manifest ]] || aw_die "unknown provider: $provider"
+  if [[ -n $workspace_root && -f $workspace_root/workspace.json && $role != orchestrator ]]; then
+    local layout_mode pillar_lead role_assignment
+    layout_mode=$(jq -r '.layout_mode // empty' "$workspace_root/workspace.json" 2>/dev/null || true)
+    if [[ $layout_mode == pillar ]]; then
+      pillar_lead=''
+      if [[ -f $workspace_root/.coordination/agents.json ]]; then
+        pillar_lead=$(jq -r '.default_lead // empty' "$workspace_root/.coordination/agents.json" 2>/dev/null || true)
+      fi
+      [[ -n $pillar_lead ]] || pillar_lead=$(jq -r '.lead // (.agents[0].role // empty)' "$workspace_root/workspace.json" 2>/dev/null || true)
+      role_assignment=$(jq -r --arg role "$role" '([.agents[]? | select(.role==$role) | .assignment_role][0]) // empty' "$workspace_root/workspace.json" 2>/dev/null || true)
+      if [[ $role == reviewer || $role == verifier || $role_assignment == reviewer || $role_assignment == verifier ]]; then
+        profile=pillar-reader
+      elif [[ $role == lead || $role_assignment == lead || ( -n $pillar_lead && $role == "$pillar_lead" ) ]]; then
+        [[ $profile == trusted || $profile == pillar-writer ]] && profile=pillar-writer
+      else
+        profile=pillar-reader
+      fi
+    fi
+  fi
   aw_valid_profile "$profile" || aw_die "invalid permission profile: $profile"
+  if [[ $profile == pillar-writer ]] && ! jq -e '.profiles | has("pillar-writer")' "$manifest" >/dev/null 2>&1; then
+    profile=trusted
+  elif [[ $profile == pillar-reader ]] && ! jq -e '.profiles | has("pillar-reader")' "$manifest" >/dev/null 2>&1; then
+    profile=safe
+  fi
   local command_json
   # Codex --last can select a sibling worktree's conversation. Managed
   # workspaces must verify even cached IDs and never use that fallback.
   local resume_directory=''
   if [[ $provider == codex && $mode == resume && -n $workspace_id ]]; then
     [[ -n $workspace_root ]] || aw_die "cannot verify resume workspace: $workspace_id"
-    resume_directory="$workspace_root/$role"
-    [[ $role == orchestrator ]] && resume_directory="$workspace_root/.orchestrator"
+    if [[ $role == orchestrator ]]; then
+      resume_directory="$workspace_root/.orchestrator"
+    elif [[ -d $workspace_root/$role ]]; then
+      resume_directory="$workspace_root/$role"
+    elif [[ -f $workspace_root/workspace.json ]]; then
+      resume_directory=$(jq -r --arg role "$role" '([.agents[]? | select(.role==$role) | .worktree][0]) // .pillar_path // empty' "$workspace_root/workspace.json")
+    fi
+    [[ -n $resume_directory ]] || resume_directory="$workspace_root/$role"
     session_id=$(python3 "$AW_SESSION_HELPER" "$resume_directory" "$session_id") || return 1
     [[ -n $session_id ]] || mode=fresh
   fi

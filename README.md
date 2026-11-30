@@ -33,7 +33,7 @@ make install-macos
 workspaces
 ```
 
-The macOS installer uses Homebrew Bash and GNU compatibility tools, installs a `launchd` monitor per opened workspace, and keeps all agents in persistent tmux sessions. `workspaces` is the interactive tree browser; `workspaces-open /path/to/repository my-feature` opens a set directly. Run `workspaces-open` with no arguments inside a Git checkout to use that checkout automatically. From a linked worktree, new agent branches start at its current commit and use a checkout-specific branch namespace. Managed worktrees live under `~/.local/share/agent-workspaces/`. Desktop window tiling is intentionally optional; tmux persistence and the coordination contract do not depend on a particular terminal or window manager.
+The macOS installer uses Homebrew Bash and GNU compatibility tools, installs a `launchd` monitor per opened workspace plus a periodic usage collector, and keeps all agents in persistent tmux sessions. `workspaces` is the interactive tree browser; `workspaces-open /path/to/repository my-feature` opens a set directly, and `workspaces-open /path/to/repository --pillar NAME` attaches directly to a sibling `../pillars/NAME` checkout (`pillar-writer` lead, `pillar-reader` reviewers) without creating extra worktrees under `~/.local/share/agent-workspaces/`. Run `workspaces-open` with no arguments inside a Git checkout to use that checkout automatically. From a linked worktree, new agent branches start at its current commit and use a checkout-specific branch namespace. Managed worktrees live under `~/.local/share/agent-workspaces/`. Desktop window tiling is intentionally optional; tmux persistence and the coordination contract do not depend on a particular terminal or window manager.
 
 ## Safety model
 
@@ -89,6 +89,8 @@ agent-workspaces reconcile-pr TASK_DIR --pr NUMBER
 agent-workspaces recover WORKSPACE_ID [ROLE]
 agent-workspaces orchestrator-set PROVIDER MODEL [WORKER_MODEL]
 agent-workspaces worker-providers-set PROVIDER[,PROVIDER...]|default
+agent-workspaces pillars [REPOSITORY] [--json]
+agent-workspaces seams [REPOSITORY_OR_WORKSPACE_ID] [--json]
 agent-workspaces models PROVIDER [--json | --efforts MODEL]
 agent-workspaces routing WORKSPACE_ID [show|reconcile] [--json]
 agent-workspaces routing WORKSPACE_ID effort-mode --mode auto|fixed

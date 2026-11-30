@@ -40,8 +40,60 @@ case "$cmd" in
     for provider in "$AW_PROVIDER_HOME"/*.json; do
       jq -e '.schema_version==1 and (.id|type=="string") and (.profiles|has("safe") and has("trusted") and has("yolo"))' "$provider" >/dev/null || { printf 'invalid  %s\n' "$provider"; failed=1; }
     done
+    if [[ -d $AW_CONFIG_HOME/repos ]]; then
+      shopt -s nullglob
+      for repo_overlay in "$AW_CONFIG_HOME/repos"/*.json; do
+        jq -e '(.seams|type=="object")' "$repo_overlay" >/dev/null || { printf 'invalid  %s\n' "$repo_overlay"; failed=1; }
+      done
+      shopt -u nullglob
+    fi
     printf 'config   %s\nstate    %s\n' "$AW_CONFIG_HOME" "$AW_DATA_HOME"
     exit "$failed"
+    ;;
+  pillars)
+    target_repo='' json_mode=0
+    while (($#)); do
+      case "$1" in
+        --json) json_mode=1; shift ;;
+        *) target_repo=$1; shift ;;
+      esac
+    done
+    [[ -n $target_repo ]] || target_repo=$PWD
+    primary_repo=$(aw_primary_repository "$target_repo") || aw_die "not a Git repository: $target_repo"
+    seams_json=$(aw_seams_json "$primary_repo")
+    rows=()
+    while IFS=$'\t' read -r p_name p_path p_branch p_wid; do
+      [[ -n $p_name ]] || continue
+      rows+=("$(jq -cn --arg name "$p_name" --arg path "$p_path" --arg branch "$p_branch" --arg wid "$p_wid" --argjson seams "$seams_json" \
+        '{pillar:$name,path:$path,branch:$branch,workspace_id:$wid,has_seam:($seams|has($name)),python_env:($seams[$name].python_env // null),mcp_servers:($seams[$name].mcp_servers // {})}')")
+    done < <(aw_discover_pillars "$primary_repo")
+    if ((json_mode == 1)); then
+      if ((${#rows[@]})); then
+        printf '%s\n' "${rows[@]}" | jq -s .
+      else
+        printf '[]\n'
+      fi
+    else
+      for row in "${rows[@]}"; do
+        jq -r '[.pillar,.branch,.workspace_id,.path] | @tsv' <<<"$row"
+      done
+    fi
+    ;;
+  seams)
+    target_ref='' json_mode=0
+    while (($#)); do
+      case "$1" in
+        --json) json_mode=1; shift ;;
+        *) target_ref=$1; shift ;;
+      esac
+    done
+    [[ -n $target_ref ]] || target_ref=${AW_WORKSPACE_ID:-$PWD}
+    seams_json=$(aw_seams_json "$target_ref")
+    if ((json_mode == 1)); then
+      printf '%s\n' "$seams_json" | jq .
+    else
+      jq -r 'to_entries[] | [.key, (.value.label // ""), ((.value.paths // []) | join(","))] | @tsv' <<<"$seams_json"
+    fi
     ;;
   resume-command) aw_resume_command "${1:?resume command}" "${2:?fresh command}" ;;
   provider-command)
@@ -538,10 +590,11 @@ PLIST
     } >"$orchestrator_root/briefing.md"
     ;;
   dispatch)
-    workspace_id='' template='' objective='' lead='' seam=general difficulty=standard prepare_only=0
+    workspace_id='' template='' objective='' lead='' seam='' pillar='' difficulty=standard prepare_only=0
     while (($#)); do
       case "$1" in
         --workspace) workspace_id=$2; shift 2 ;;
+        --pillar) pillar=$2; shift 2 ;;
         --template) template=$2; shift 2 ;;
         --objective) objective=$2; shift 2 ;;
         --lead) lead=$2; shift 2 ;;
@@ -551,8 +604,22 @@ PLIST
         *) aw_die "unknown dispatch option: $1" ;;
       esac
     done
+    if [[ -n $pillar ]]; then
+      [[ $pillar =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || aw_die "invalid pillar name: $pillar"
+      if [[ -z $workspace_id ]]; then
+        primary_repo=$(aw_primary_repository "$PWD") || aw_die 'dispatch --pillar without --workspace requires running inside a Git repository'
+        repo_hash=$(printf '%s' "$primary_repo" | shasum -a 256 | cut -c1-10)
+        workspace_id="$repo_hash:pillar-$pillar"
+      fi
+      if [[ -z $seam ]]; then
+        if aw_seams_json "$workspace_id" | jq -e --arg p "$pillar" 'has($p)' >/dev/null 2>&1; then
+          seam=$pillar
+        fi
+      fi
+    fi
+    [[ -n $seam ]] || seam=general
     [[ -n $workspace_id && -n $template && -n $objective && -n $lead ]] || \
-      aw_die 'dispatch requires --workspace, --template, --objective, and --lead'
+      aw_die 'dispatch requires --workspace (or --pillar), --template, --objective, and --lead'
     [[ $difficulty =~ ^(simple|standard|complex)$ ]] || aw_die 'difficulty must be simple, standard or complex'
     if [[ $prepare_only == 1 ]]; then
       exec python3 "$(dirname "$catalog_script")/measurement.py" stage "$workspace_id" --role "$lead" --template "$template" --objective "$objective" --seam "$seam" --difficulty "$difficulty"
@@ -578,6 +645,9 @@ PLIST
     paths=(); roles=()
     while IFS= read -r role; do
       path="$workspace_root/$role"
+      if [[ ! -d $path && -f $manifest ]]; then
+        path=$(jq -r --arg role "$role" '([.agents[]? | select(.role==$role) | .worktree][0]) // .pillar_path // empty' "$manifest")
+      fi
       [[ -d $path ]] || continue
       roles+=("$role"); paths+=("$path")
     done < <(jq -r '.providers[]' "$manifest")
@@ -592,8 +662,11 @@ PLIST
     done
     [[ $confirmed == true ]] || exit 0
     [[ $dirty_found == false ]] || aw_die 'sync requires every worker worktree to be clean'
+    declare -A rebased_paths=()
     for index in "${!paths[@]}"; do
       role=${roles[$index]}; path=${paths[$index]}
+      [[ -z ${rebased_paths[$path]:-} ]] || continue
+      rebased_paths[$path]=1
       git -C "$path" rebase "$base" || { git -C "$path" rebase --abort 2>/dev/null || true; aw_die "rebase failed for $role"; }
     done
     aw_audit "$workspace_root" workspace.synced "$(jq -cn --arg base "$base" --arg machine "$(jq -r '.machine_id // "legacy"' "$manifest")" '{base:$base,machine_id:$machine}')" user:confirmed-via-orchestrator
@@ -947,7 +1020,7 @@ PLIST
       if [[ $role == orchestrator ]]; then
         profile=$(jq -r '.orchestrator_profile // "trusted"' "$AW_CONFIG_FILE")
       elif [[ -n $workspace_root && -f $workspace_root/workspace.json ]]; then
-        profile=$(jq -r '.profile // "trusted"' "$workspace_root/workspace.json")
+        profile=$(jq -r --arg role "$role" '([.agents[]? | select(.role==$role) | .profile][0]) // .profile // "trusted"' "$workspace_root/workspace.json")
       else
         profile=$(tmux show-option -qv -t "$session" @aw_profile); profile=${profile:-trusted}
       fi
