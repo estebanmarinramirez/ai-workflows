@@ -8,14 +8,6 @@ On Omarchy, open **Workspaces → Workspaces Manager** for the primary flow. It 
 
 On macOS, `workspaces` presents repositories with their linked Git worktrees and agent sets as nested fzf trees. The preview shows branch state, worker roles, and live tmux sessions. Select a branch worktree to open its folder or start a collaboration from that commit.
 
-## Zed-native frontend (experimental)
-
-For native Zed subagents without tmux, provider CLIs or desktop installation, use
-`python3 bin/agent-workspaces-zed --help`. The main Zed thread dispatches workers;
-this recorder prepares isolated candidates and independently verifies results.
-See [the Zed workflow](docs/zed-native.md) for the coordinator procedure, API-cost
-limits and explicit replay ineligibility.
-
 ## Install
 
 ### Omarchy

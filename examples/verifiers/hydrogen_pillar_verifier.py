@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Deterministic Hydrogen 9-pillar Rust verifier for Zed and CLI workflows.
+"""Deterministic Hydrogen 9-pillar Rust verifier for aw-tui and CLI workflows.
 
 Compatible with:
-1. `lib/zed_workflow.py` / `lib/dream_capture.py` / `lib/measurement.py` request-file
-   invocation (`python3 verifier.py /path/to/request.json`), where exit code `0`
-   means accepted, `1` means quality/gate rejection, and `2` means operational or
+1. `lib/measurement.py` / `lib/dream_capture.py` request-file invocation
+   (`python3 verifier.py /path/to/request.json`), where exit code `0` means
+   accepted, `1` means quality/gate rejection, and `2` means operational or
    infrastructure error.
-2. Standalone CLI invocation:
+2. Standalone CLI invocation (used directly and by `aw-tui` `[v]`):
    `python3 examples/verifiers/hydrogen_pillar_verifier.py --pillar spark --stage verify`
 
 Safety invariants:
@@ -803,12 +803,12 @@ def verify(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Deterministic Hydrogen 9-pillar verifier for Zed and CLI workflows."
+        description="Deterministic Hydrogen 9-pillar verifier for aw-tui and CLI workflows."
     )
     parser.add_argument(
         "request_json",
         nargs="?",
-        help="Optional path to request.json supplied by zed_workflow.py or measurement.py",
+        help="Optional path to request.json supplied by measurement.py",
     )
     parser.add_argument(
         "--pillar",

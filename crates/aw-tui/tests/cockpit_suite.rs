@@ -335,7 +335,7 @@ fn native_session_scanner_parses_agy_claude_codex_and_grok_fixtures() {
             "payload": {
                 "session_id": codex_sid,
                 "cwd": repo_dir.display().to_string(),
-                "git": {"branch": "feat/zed-native-workflows"}
+                "git": {"branch": "main"}
             }
         }),
         serde_json::json!({

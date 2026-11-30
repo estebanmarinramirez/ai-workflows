@@ -24,7 +24,7 @@ check-rust:
 	fi
 
 test:
-	python3 tests/zed
+	python3 -m unittest tests/test_agy_and_sessions.py
 	python3 tests/test_hydrogen_verifier.py
 	python3 tests/measurement
 	python3 tests/dream-statistics

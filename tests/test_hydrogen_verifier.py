@@ -20,7 +20,6 @@ sys.path.insert(0, str(ROOT / "lib"))
 sys.path.insert(0, str(ROOT / "examples" / "verifiers"))
 
 import hydrogen_pillar_verifier as hv
-import zed_workflow as zed
 
 
 EXPECTED_PILLARS = (
@@ -235,15 +234,29 @@ class HydrogenVerifierTests(unittest.TestCase):
         self.assertFalse(infra["valid"])
         self.assertEqual(infra["exit_code"], 2)
 
-    def test_zed_workflow_end_to_end_contract_with_frozen_verifier_copy(self) -> None:
+    def test_request_json_end_to_end_contract_with_verifier_cli(self) -> None:
         source = self.base / "hydrogen-source"
         (source / "crates" / "spark" / "src").mkdir(parents=True)
-        zed.git(source, "init", "--quiet")
+        subprocess.run(["git", "-C", str(source), "init", "--quiet"], check=True)
+        subprocess.run(["git", "-C", str(source), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(source), "config", "user.email", "t@example.com"], check=True)
         (source / "crates" / "spark" / "src" / "lib.rs").write_text(
             "pub fn state() -> u32 { 1 }\n"
         )
-        zed.git(source, "add", "crates/spark/src/lib.rs")
-        zed.git(source, "commit", "--quiet", "-m", "baseline")
+        subprocess.run(["git", "-C", str(source), "add", "crates/spark/src/lib.rs"], check=True)
+        subprocess.run(["git", "-C", str(source), "commit", "--quiet", "-m", "baseline"], check=True)
+        baseline = subprocess.check_output(
+            ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
+        ).strip()
+
+        (source / "crates" / "spark" / "src" / "lib.rs").write_text(
+            "pub fn state() -> u32 { 42 }\n"
+        )
+        subprocess.run(["git", "-C", str(source), "add", "crates/spark/src/lib.rs"], check=True)
+        subprocess.run(["git", "-C", str(source), "commit", "--quiet", "-m", "candidate"], check=True)
+        candidate_sha = subprocess.check_output(
+            ["git", "-C", str(source), "rev-parse", "HEAD"], text=True
+        ).strip()
 
         fake_bin = self.base / "fake-bin"
         fake_bin.mkdir()
@@ -265,33 +278,30 @@ class HydrogenVerifierTests(unittest.TestCase):
         )
         cargo_shim.chmod(0o755)
 
-        brief = self.base / "brief.txt"
-        brief.write_text("Update spark state() to return 42.")
-        report_file = self.base / "worker-report.txt"
-        report_file.write_text("Updated crates/spark/src/lib.rs.")
-        task_dir = self.base / "zed-task"
-        verifier_src = ROOT / "examples" / "verifiers" / "hydrogen_pillar_verifier.py"
-
-        zed.initialize(source, task_dir, brief, verifier_src, max_attempts=2)
-        prepared = zed.prepare(task_dir, "claude-sonnet-5-5")
-        candidate = Path(prepared["candidate"])
-        (candidate / "crates" / "spark" / "src" / "lib.rs").write_text(
-            "pub fn state() -> u32 { 42 }\n"
-        )
-
-        patched_path = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
-        with patch.dict(os.environ, {"PATH": patched_path}):
-            finished = zed.finish(
-                task_dir, prepared["attempt_id"], "zed-session-spark-1", report_file
+        req_file = self.base / "request.json"
+        req_file.write_text(
+            json.dumps(
+                {
+                    "worktree": str(source),
+                    "baseline_commit": baseline,
+                    "output_commit": candidate_sha,
+                    "stage": "verify",
+                }
             )
-
-        self.assertTrue(finished["result"]["accepted"])
-        self.assertTrue(finished["result"]["valid"])
-        self.assertEqual(finished["result"]["exit_code"], 0)
-
-        stdout_json = json.loads(
-            (task_dir / prepared["attempt_id"] / "verification" / "stdout.log").read_text()
         )
+        verifier_src = ROOT / "examples" / "verifiers" / "hydrogen_pillar_verifier.py"
+        patched_path = f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+        env = dict(os.environ, PATH=patched_path, HYDROGEN_PILLAR="spark")
+        proc = subprocess.run(
+            [sys.executable, str(verifier_src), str(req_file)],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        stdout_json = json.loads(proc.stdout)
+        self.assertTrue(stdout_json["accepted"])
+        self.assertTrue(stdout_json["valid"])
         self.assertEqual(stdout_json["pillar"], "spark")
         self.assertEqual(stdout_json["stage"], "verify")
         self.assertFalse(stdout_json["rustfmt_invoked"])
@@ -327,7 +337,7 @@ class HydrogenVerifierTests(unittest.TestCase):
         ):
             self.assertIn(profile_name, profile_props)
 
-        for provider_name in ("grok", "codex", "claude"):
+        for provider_name in ("agy", "grok", "codex", "claude"):
             doc = json.loads(
                 (ROOT / "config" / "providers" / f"{provider_name}.json").read_text()
             )

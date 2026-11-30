@@ -1,6 +1,6 @@
 # Hydrogen 9-Pillar macOS Operator Guide
 
-This guide documents how to run Hydrogen's nine persistent pillar worktrees natively on Apple Silicon macOS using `aw-tui`, `workspaces`, `workspaces-open`, `agent-workspaces-zed`, deterministic Rust verifiers, and scoped per-pillar MCP/Python environments.
+This guide documents how to run Hydrogen's nine persistent pillar worktrees natively on Apple Silicon macOS using `aw-tui`, `workspaces`, `workspaces-open`, deterministic Rust verifiers, and scoped per-pillar MCP/Python environments.
 
 ## 1. Architecture and Anti-Sprawl Invariants
 
@@ -137,11 +137,9 @@ grok --permission-mode acceptEdits --sandbox hydrogen-writer
 
 Verify discovered settings for a pillar directory at any time with `grok inspect`.
 
-## 5. Deterministic Rust Verification and Zed ACP (`agent-workspaces-zed`)
+## 5. Deterministic Rust Pillar Verification
 
-### Standalone Pillar Verification
-
-Run `examples/verifiers/hydrogen_pillar_verifier.py` directly against any clean or in-progress pillar checkout:
+Run `examples/verifiers/hydrogen_pillar_verifier.py` directly (or via `[v]` inside `aw-tui`) against any clean or in-progress pillar checkout:
 
 ```sh
 # Fast iteration check (cargo check-<pillar> + cargo test-<pillar>)
@@ -155,32 +153,4 @@ python3 /Users/hyper-dev/Developer/ai-workflows/examples/verifiers/hydrogen_pill
   --worktree /Users/hyper-dev/Developer/in-review/pillars/spark
 ```
 
-The verifier enforces `CARGO_INCREMENTAL=0` and `RUSTC_WRAPPER=/opt/homebrew/bin/sccache`, emits structured JSON on stdout, and exits `0` (accepted), `1` (gate rejection), or `2` (configuration/infrastructure error).
-
-### Zed-Native Candidate Workflow (`agent-workspaces-zed`)
-
-Drive isolated candidate attempts from Zed's agent panel against a clean `pillar/<name>` checkout without mutating your branch HEAD until verified:
-
-```sh
-# 1. Initialize frozen task contract outside the Hydrogen checkout
-python3 /Users/hyper-dev/Developer/ai-workflows/bin/agent-workspaces-zed init \
-  /Users/hyper-dev/Developer/in-review/pillars/spark \
-  /tmp/aw-zed-spark-task \
-  --brief /tmp/spark-brief.txt \
-  --verifier /Users/hyper-dev/Developer/ai-workflows/examples/verifiers/hydrogen_pillar_verifier.py \
-  --max-attempts 3 --max-active 1 --timeout 600
-
-# 2. Prepare an attempt and dispatch the returned prompt to a Zed subagent
-python3 /Users/hyper-dev/Developer/ai-workflows/bin/agent-workspaces-zed prepare \
-  /tmp/aw-zed-spark-task --model claude-sonnet-5-5
-
-# 3. Record the returned Zed session ID and run the frozen Hydrogen verifier
-HYDROGEN_PILLAR=spark python3 /Users/hyper-dev/Developer/ai-workflows/bin/agent-workspaces-zed finish \
-  /tmp/aw-zed-spark-task 000001 \
-  --session-id ZED_SESSION_ID --report /tmp/spark-worker-report.txt
-
-# 4. Inspect verification status and artifact integrity hashes
-python3 /Users/hyper-dev/Developer/ai-workflows/bin/agent-workspaces-zed status /tmp/aw-zed-spark-task
-```
-
-If `HYDROGEN_PILLAR` is not set in the environment, `hydrogen_pillar_verifier.py` automatically infers the target pillar(s) from the files changed between `baseline_commit` and `output_commit` using the seam rules in `config/repos/trading-system.json`.
+The verifier enforces `CARGO_INCREMENTAL=0` and `RUSTC_WRAPPER=/opt/homebrew/bin/sccache`, emits structured JSON on stdout, and exits `0` (accepted), `1` (gate rejection), or `2` (configuration/infrastructure error). If `--pillar` / `HYDROGEN_PILLAR` is omitted in request-JSON mode, `hydrogen_pillar_verifier.py` automatically infers the target pillar(s) from the files changed between `baseline_commit` and `output_commit` using the seam rules in `config/repos/trading-system.json`.
