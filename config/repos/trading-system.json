@@ -1,0 +1,331 @@
+{
+  "schema_version": 1,
+  "description": "Hydrogen nine-pillar Rust workspace configuration overlay",
+  "trunk_branch": "integration/research-quality-20261105",
+  "pillars": [
+    "platform",
+    "research",
+    "ml",
+    "spark",
+    "data",
+    "ledger",
+    "execution",
+    "strategies",
+    "experience"
+  ],
+  "build_env": {
+    "CARGO_INCREMENTAL": "0",
+    "RUSTC_WRAPPER": "/opt/homebrew/bin/sccache"
+  },
+  "verify_gates": [
+    [
+      "cargo",
+      "xtask",
+      "layering"
+    ],
+    [
+      "cargo",
+      "xtask",
+      "budgets"
+    ],
+    [
+      "git",
+      "diff",
+      "--check"
+    ]
+  ],
+  "mcp_catalog": {
+    "exchanges-rag": {
+      "path": "/Users/hyper-dev/Developer/legacy-extract/exchanges-rag",
+      "pillars": [
+        "data",
+        "execution"
+      ]
+    },
+    "brain-rag": {
+      "path": "/Users/hyper-dev/Developer/legacy-extract/brain-rag",
+      "pillars": [
+        "research",
+        "strategies"
+      ]
+    }
+  },
+  "python_envs": {
+    "ml": "/Users/hyper-dev/Developer/ml-envs/ml-lab",
+    "spark": "/Users/hyper-dev/Developer/ml-envs/llm-lab"
+  },
+  "seams": {
+    "platform": {
+      "label": "Trunk, gates, budgets and layering, CI, release ritual, beta distribution, site and account service",
+      "branch": "pillar/platform",
+      "check_alias": "check-platform",
+      "test_alias": "test-platform",
+      "check_crates": [
+        "xtask",
+        "trading-platform"
+      ],
+      "test_crates": [
+        "xtask",
+        "trading-platform"
+      ],
+      "paths": [
+        "xtask/**",
+        "crates/platform/**",
+        "infra/**",
+        "deploy/**",
+        "scripts/ops/**",
+        "supply-chain/**",
+        ".github/**",
+        "docs/pillars/platform.md"
+      ],
+      "mcp_servers": {},
+      "python_env": null
+    },
+    "research": {
+      "label": "Research runner, reports, scenarios, agents, and research desk",
+      "branch": "pillar/research",
+      "check_alias": "check-research",
+      "test_alias": "test-research",
+      "check_crates": [
+        "trading-research",
+        "trading-research-bin",
+        "agents-front-desk"
+      ],
+      "test_crates": [
+        "trading-research",
+        "agents-front-desk"
+      ],
+      "paths": [
+        "crates/research/**",
+        "bins/trading-research/**",
+        "crates/agents/front-desk/**",
+        "crates/agents/analytics/**",
+        "crates/experiment-replay/**",
+        "crates/pipeline-replay/**",
+        "crates/bounded-search/**",
+        "docs/pillars/research.md"
+      ],
+      "mcp_servers": {
+        "brain-rag": {
+          "path": "/Users/hyper-dev/Developer/legacy-extract/brain-rag"
+        }
+      },
+      "python_env": null
+    },
+    "ml": {
+      "label": "Model projects, training data, and forecast worker",
+      "branch": "pillar/ml",
+      "check_alias": "check-ml",
+      "test_alias": "test-ml",
+      "check_crates": [
+        "trading-inference",
+        "trading-market-history-pages",
+        "trading-market-history-dynamic"
+      ],
+      "test_crates": [
+        "trading-inference",
+        "trading-market-history-pages"
+      ],
+      "paths": [
+        "crates/inference/**",
+        "crates/market-history-pages/**",
+        "crates/market-history-page-source/**",
+        "crates/market-history-dynamic/**",
+        "bins/market-history-pages-capture/**",
+        "bins/market-history-dynamic/**",
+        "crates/research/src/model_projects/**",
+        "docs/pillars/ml.md"
+      ],
+      "mcp_servers": {},
+      "python_env": "/Users/hyper-dev/Developer/ml-envs/ml-lab"
+    },
+    "spark": {
+      "label": "Local inference on Spark: local model, recorder, alerts, digests, and market states",
+      "branch": "pillar/spark",
+      "check_alias": "check-spark",
+      "test_alias": "test-spark",
+      "check_crates": [
+        "trading-spark",
+        "trading-baselines",
+        "spark-worker",
+        "conditions-recorder"
+      ],
+      "test_crates": [
+        "trading-spark",
+        "trading-baselines"
+      ],
+      "paths": [
+        "crates/spark/**",
+        "crates/baselines/**",
+        "bins/spark-worker/**",
+        "bins/conditions-recorder/**",
+        "docs/pillars/spark.md"
+      ],
+      "mcp_servers": {},
+      "python_env": "/Users/hyper-dev/Developer/ml-envs/llm-lab"
+    },
+    "data": {
+      "label": "Capture, data lake, market-data storage, Databento, account-data service, and evidence store",
+      "branch": "pillar/data",
+      "check_alias": "check-data",
+      "test_alias": "test-data",
+      "check_crates": [
+        "trading-market-data",
+        "trading-lake",
+        "trading-databento",
+        "trading-evidence",
+        "lake-convert-bin"
+      ],
+      "test_crates": [
+        "trading-market-data",
+        "trading-lake",
+        "trading-databento",
+        "trading-evidence"
+      ],
+      "paths": [
+        "crates/market-data/**",
+        "crates/lake/**",
+        "crates/databento/**",
+        "crates/evidence/**",
+        "crates/account-data/**",
+        "crates/news/**",
+        "crates/summary/**",
+        "bins/lake-convert/**",
+        "bins/account-data-service/**",
+        "docs/pillars/data.md"
+      ],
+      "mcp_servers": {
+        "exchanges-rag": {
+          "path": "/Users/hyper-dev/Developer/legacy-extract/exchanges-rag"
+        }
+      },
+      "python_env": null
+    },
+    "ledger": {
+      "label": "Double-entry ledger, cash ingestion, reconciliation, timeline, and portfolio analytics",
+      "branch": "pillar/ledger",
+      "check_alias": "check-ledger",
+      "test_alias": "test-ledger",
+      "check_crates": [
+        "trading-ledger",
+        "ledger-rebuild"
+      ],
+      "test_crates": [
+        "trading-ledger"
+      ],
+      "paths": [
+        "crates/ledger/**",
+        "bins/ledger-rebuild/**",
+        "docs/pillars/ledger.md"
+      ],
+      "mcp_servers": {},
+      "python_env": null
+    },
+    "execution": {
+      "label": "Order path, venue clients, risk, IBKR, brackets, and security fixes",
+      "branch": "pillar/execution",
+      "check_alias": "check-execution",
+      "test_alias": "test-execution",
+      "check_crates": [
+        "trading-shared",
+        "trading-gateway",
+        "trading-ibkr",
+        "trading-account-data",
+        "trading-account-broker",
+        "account-data-broker"
+      ],
+      "test_crates": [
+        "trading-shared",
+        "trading-account-data",
+        "trading-account-broker",
+        "account-data-broker"
+      ],
+      "paths": [
+        "crates/gateway/**",
+        "crates/ibkr/**",
+        "crates/shared/**",
+        "crates/account-broker/**",
+        "crates/cli/**",
+        "bins/account-data-broker/**",
+        "bins/ibkr-demo/**",
+        "bins/trading-crypto/**",
+        "docs/pillars/execution.md"
+      ],
+      "mcp_servers": {
+        "exchanges-rag": {
+          "path": "/Users/hyper-dev/Developer/legacy-extract/exchanges-rag"
+        }
+      },
+      "python_env": null
+    },
+    "strategies": {
+      "label": "Scanner, arbitrage, carry, pair trading, and strategy host",
+      "branch": "pillar/strategies",
+      "check_alias": "check-strategies",
+      "test_alias": "test-strategies",
+      "check_crates": [
+        "trading-scanner",
+        "trading-engine"
+      ],
+      "test_crates": [
+        "trading-scanner",
+        "trading-engine"
+      ],
+      "paths": [
+        "crates/scanner/**",
+        "crates/engine/**",
+        "bins/indicators-demo/**",
+        "docs/pillars/strategies.md"
+      ],
+      "mcp_servers": {
+        "brain-rag": {
+          "path": "/Users/hyper-dev/Developer/legacy-extract/brain-rag"
+        }
+      },
+      "python_env": null
+    },
+    "experience": {
+      "label": "Terminal UI, design system, home, mouse and keyboard, and themes",
+      "branch": "pillar/experience",
+      "check_alias": "check-experience",
+      "test_alias": "test-experience",
+      "check_crates": [
+        "trading-tui",
+        "chart-demo-bin",
+        "map-demo-bin"
+      ],
+      "test_crates": [
+        "trading-tui"
+      ],
+      "paths": [
+        "crates/tui/**",
+        "bins/chart-demo/**",
+        "bins/map-demo/**",
+        "bins/trading-tui-client/**",
+        "DESIGN.md",
+        "docs/pillars/experience.md"
+      ],
+      "mcp_servers": {},
+      "python_env": null
+    },
+    "shared": {
+      "label": "Workspace manifests, governance budgets, layering baseline, and shared protocol crates",
+      "paths": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "budgets.toml",
+        "layering-baseline.toml",
+        "deny.toml",
+        "rust-toolchain.toml",
+        "config/instrument_graph/**",
+        "crates/proto/**",
+        "crates/bus/**",
+        "crates/observability/**",
+        "crates/resolver/**",
+        "bins/graph-lint/**",
+        "bins/trading-bus/**",
+        "docs/pillars/README.md"
+      ]
+    }
+  }
+}

@@ -39,6 +39,16 @@
     ],
     "yolo": [
       "--dangerously-bypass-approvals-and-sandbox"
+    ],
+    "pillar-writer": [
+      "--sandbox",
+      "workspace-write",
+      "--ask-for-approval",
+      "on-request"
+    ],
+    "pillar-reader": [
+      "--sandbox",
+      "read-only"
     ]
   },
   "models": [

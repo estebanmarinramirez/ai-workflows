@@ -1,0 +1,146 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Agent Workspace provider manifest",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "id",
+    "label",
+    "executable",
+    "fresh",
+    "resume",
+    "continue",
+    "profiles",
+    "models"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "label": {
+      "type": "string",
+      "minLength": 1
+    },
+    "executable": {
+      "type": "string",
+      "minLength": 1
+    },
+    "process_pattern": {
+      "type": "string"
+    },
+    "update": {
+      "type": "object",
+      "properties": {
+        "manager": {
+          "type": "string"
+        },
+        "tool": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": true
+    },
+    "fresh": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string"
+      }
+    },
+    "resume": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string"
+      }
+    },
+    "continue": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string"
+      }
+    },
+    "profiles": {
+      "type": "object",
+      "required": [
+        "safe",
+        "trusted",
+        "yolo"
+      ],
+      "properties": {
+        "safe": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "trusted": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "yolo": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "pillar-writer": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "pillar-reader": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "models": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "efforts"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "efforts": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": true
+      }
+    },
+    "catalog_reviewed_at": {
+      "type": "string"
+    },
+    "repository": {
+      "type": "string"
+    }
+  },
+  "additionalProperties": true
+}

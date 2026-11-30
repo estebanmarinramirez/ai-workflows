@@ -44,6 +44,16 @@
     "yolo": [
       "--permission-mode",
       "bypassPermissions"
+    ],
+    "pillar-writer": [
+      "--permission-mode",
+      "acceptEdits"
+    ],
+    "pillar-reader": [
+      "--permission-mode",
+      "plan",
+      "--disallowedTools",
+      "Edit,Write"
     ]
   },
   "models": [
