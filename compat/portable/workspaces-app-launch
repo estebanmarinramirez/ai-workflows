@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# Native macOS app launcher entrypoint for /Applications/Workspaces.app.
+# Opens (or focuses) a dedicated GPU terminal window running aw-tui.
+
+set -euo pipefail
+
+export LANG="${LANG:-en_US.UTF-8}"
+export LC_CTYPE="${LC_CTYPE:-en_US.UTF-8}"
+export PATH="$HOME/.local/bin:$HOME/.local/share/mise/shims:$HOME/.cargo/bin:/opt/homebrew/opt/coreutils/libexec/gnubin:/opt/homebrew/opt/findutils/libexec/gnubin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+config_file="${XDG_CONFIG_HOME:-$HOME/.config}/agent-workspaces/config.json"
+cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/agent-workspaces"
+mkdir -p "$cache_dir"
+pid_file="$cache_dir/cockpit-app.pid"
+term_file="$cache_dir/cockpit-app.term"
+
+mode="${1:-launch}"
+
+# Inner runner invoked inside the newly opened terminal window.
+if [[ $mode == --run-inner ]]; then
+  shift
+  printf '%s\n' "$$" >"$pid_file"
+  trap 'rm -f "$pid_file" "$term_file"' EXIT INT TERM
+  aw_tui_bin="$HOME/.local/bin/aw-tui"
+  if [[ ! -x $aw_tui_bin ]]; then
+    aw_tui_bin=$(command -v aw-tui || true)
+  fi
+  if [[ -z $aw_tui_bin ]]; then
+    printf 'Workspaces error: aw-tui binary not found in ~/.local/bin/aw-tui\n' >&2
+    read -r -p 'Press Enter to close...' _
+    exit 1
+  fi
+  exec "$aw_tui_bin" "$@"
+fi
+
+force_new=0
+[[ $mode == --new-window ]] && force_new=1
+
+# If a cockpit window is already alive, bring its terminal app to the foreground.
+if ((force_new == 0)) && [[ -f $pid_file ]]; then
+  existing_pid=$(tr -d '[:space:]' <"$pid_file" 2>/dev/null || true)
+  if [[ $existing_pid =~ ^[0-9]+$ ]] && kill -0 "$existing_pid" 2>/dev/null; then
+    active_term=$(cat "$term_file" 2>/dev/null || printf '')
+    case "$active_term" in
+      kitty)   /usr/bin/osascript -e 'tell application "kitty" to activate' >/dev/null 2>&1 && exit 0 ;;
+      ghostty) /usr/bin/osascript -e 'tell application "Ghostty" to activate' >/dev/null 2>&1 && exit 0 ;;
+      iterm)   /usr/bin/osascript -e 'tell application "iTerm" to activate' >/dev/null 2>&1 && exit 0 ;;
+      terminal) /usr/bin/osascript -e 'tell application "Terminal" to activate' >/dev/null 2>&1 && exit 0 ;;
+    esac
+  fi
+  rm -f "$pid_file" "$term_file"
+fi
+
+default_dir="$HOME/Developer/in-review/trading-system"
+if [[ -f $config_file ]] && command -v jq >/dev/null 2>&1; then
+  cfg_repo=$(jq -r '.default_repository // empty' "$config_file" 2>/dev/null || true)
+  cfg_repo="${cfg_repo/#\~/$HOME}"
+  [[ -n $cfg_repo && -d $cfg_repo ]] && default_dir="$cfg_repo"
+fi
+[[ -d $default_dir ]] || default_dir="$HOME/Developer"
+[[ -d $default_dir ]] || default_dir="$HOME"
+
+preferred_term="${AW_TERMINAL_APP:-auto}"
+if [[ $preferred_term == auto && -f $config_file ]] && command -v jq >/dev/null 2>&1; then
+  cfg_term=$(jq -r '.macos_terminal // "auto"' "$config_file" 2>/dev/null || printf 'auto')
+  [[ -n $cfg_term ]] && preferred_term="$cfg_term"
+fi
+
+find_iterm_app() {
+  if [[ -d /Applications/iTerm.app ]]; then
+    printf '/Applications/iTerm.app\n'
+  elif [[ -d $HOME/Applications/iTerm.app ]]; then
+    printf '%s/Applications/iTerm.app\n' "$HOME"
+  else
+    return 1
+  fi
+}
+
+select_terminal() {
+  case "$preferred_term" in
+    kitty|ghostty|iterm|terminal)
+      printf '%s\n' "$preferred_term"
+      return 0
+      ;;
+  esac
+  if pgrep -x kitty >/dev/null 2>&1 && [[ -d /Applications/kitty.app ]]; then
+    printf 'kitty\n'
+  elif pgrep -ix ghostty >/dev/null 2>&1 && [[ -d /Applications/Ghostty.app ]]; then
+    printf 'ghostty\n'
+  elif pgrep -ix iTerm2 >/dev/null 2>&1 && find_iterm_app >/dev/null; then
+    printf 'iterm\n'
+  elif [[ -d /Applications/kitty.app ]]; then
+    printf 'kitty\n'
+  elif [[ -d /Applications/Ghostty.app ]]; then
+    printf 'ghostty\n'
+  elif find_iterm_app >/dev/null; then
+    printf 'iterm\n'
+  else
+    printf 'terminal\n'
+  fi
+}
+
+self_bin="$HOME/.local/bin/workspaces-app-launch"
+[[ -x $self_bin ]] || self_bin="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+
+tui_args=()
+if git -C "$default_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  tui_args=(--repo "$default_dir")
+fi
+
+chosen=$(select_terminal)
+printf '%s\n' "$chosen" >"$term_file"
+
+case "$chosen" in
+  kitty)
+    open -na /Applications/kitty.app --args \
+      --title "Agent Workspaces" \
+      --directory "$default_dir" \
+      "$self_bin" --run-inner "${tui_args[@]}"
+    ;;
+  ghostty)
+    open -na /Applications/Ghostty.app --args \
+      --title="Agent Workspaces" \
+      --working-directory="$default_dir" \
+      -e "$self_bin" --run-inner "${tui_args[@]}"
+    ;;
+  iterm)
+    iterm_app=$(find_iterm_app)
+    quoted_cmd=$(printf '%q ' "$self_bin" --run-inner "${tui_args[@]}")
+    /usr/bin/osascript - "$iterm_app" "$default_dir" "$quoted_cmd" <<'APPLESCRIPT'
+on run argv
+  set appPath to item 1 of argv
+  set workDir to item 2 of argv
+  set runCmd to item 3 of argv
+  tell application appPath
+    activate
+    create window with default profile command ("cd " & quoted form of workDir & " && exec " & runCmd)
+  end tell
+end run
+APPLESCRIPT
+    ;;
+  *)
+    quoted_cmd=$(printf '%q ' "$self_bin" --run-inner "${tui_args[@]}")
+    /usr/bin/osascript - "$default_dir" "$quoted_cmd" <<'APPLESCRIPT'
+on run argv
+  set workDir to item 1 of argv
+  set runCmd to item 2 of argv
+  tell application "Terminal"
+    activate
+    do script ("cd " & quoted form of workDir & " && exec " & runCmd)
+  end tell
+end run
+APPLESCRIPT
+    ;;
+esac

@@ -25,6 +25,7 @@ check-rust:
 
 test:
 	python3 -m unittest tests/test_agy_and_sessions.py
+	python3 -m unittest tests/test_macos_app.py
 	python3 tests/test_hydrogen_verifier.py
 	python3 tests/measurement
 	python3 tests/dream-statistics

@@ -243,9 +243,18 @@ pub async fn run_cli() -> Result<()> {
         "starting interactive aw-tui cockpit"
     );
 
-    let handoff = run_tui_loop(cli.repo, cli.pillar).await?;
-    if let Some(spec) = handoff {
-        execute_foreground_workspaces_open(spec)?;
+    loop {
+        let handoff = run_tui_loop(cli.repo.clone(), cli.pillar.clone()).await?;
+        match handoff {
+            Some(spec) => {
+                let inside_tmux = env::var_os("TMUX").is_some();
+                execute_foreground_workspaces_open(spec)?;
+                if inside_tmux {
+                    break;
+                }
+            }
+            None => break,
+        }
     }
     Ok(())
 }
