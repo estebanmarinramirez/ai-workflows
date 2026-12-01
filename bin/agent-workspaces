@@ -214,22 +214,47 @@ case "$cmd" in
     exec python3 "$catalog_script" "$@"
     ;;
   discover-session)
-    provider=${1:?provider}; directory=${2:?directory}; preferred=${3:-}
-    case "$provider" in
-      agy|claude|codex|grok) ;;
-      *) aw_die "unknown provider: $provider" ;;
-    esac
-    found=$(python3 "$AW_SESSION_HELPER" discover "$provider" "$directory" "$preferred")
+    # SESSION_LEDGER_PATCH_V1
+    provider=${1:?provider}; directory=${2:?directory}; shift 2
+    preferred=''
+    if (($#)) && [[ $1 != --* ]]; then preferred=$1; shift; fi
+    case "$provider" in agy|claude|codex|grok) ;; *) aw_die "unknown provider: $provider" ;; esac
+    found=$(python3 "$AW_SESSION_HELPER" discover "$provider" "$directory" "$preferred" "$@")
     if [[ -n $found ]]; then printf '%s\n' "$found"; fi
     ;;
   sessions-list)
     exec python3 "$AW_SESSION_HELPER" list "$@"
     ;;
   remember-session)
-    session=${1:?tmux session}; provider=${2:?provider}; directory=${3:?directory}
-    session_id=$("$0" discover-session "$provider" "$directory" || true)
+    session=${1:?tmux session}; provider=${2:?provider}; directory=${3:?directory}; shift 3
+    ledger_path='' role_name='' exclude_claimed=1 since_ns=0
+    while (($#)); do
+      case "$1" in
+        --exclude-claimed) exclude_claimed=1; shift ;;
+        --no-exclude-claimed) exclude_claimed=0; shift ;;
+        --ledger) ledger_path=${2:?ledger path}; shift 2 ;;
+        --role) role_name=${2:?role}; shift 2 ;;
+        --since-ns) since_ns=${2:?since_ns}; shift 2 ;;
+        *) aw_die "unknown remember-session option: $1" ;;
+      esac
+    done
+    clean_sess=${session#=}
+    [[ -n $role_name ]] || role_name=$(tmux show-option -qv -t "=$clean_sess" @aw_role 2>/dev/null || true)
+    [[ -n $role_name ]] || role_name=$clean_sess
+    if [[ -z $ledger_path ]]; then
+      if [[ -n ${AW_COORDINATION_DIR:-} ]]; then ledger_path="$AW_COORDINATION_DIR/session-ledger.json"
+      else
+        wid=$(tmux show-option -qv -t "=$clean_sess" @aw_workspace_id 2>/dev/null || true)
+        [[ -n $wid ]] && wroot=$(aw_workspace_root "$wid" 2>/dev/null || true) && [[ -n $wroot ]] && ledger_path="$wroot/.coordination/session-ledger.json"
+      fi
+    fi
+    disc_args=(--tmux-session "$clean_sess" --role "$role_name")
+    ((exclude_claimed == 1)) && disc_args+=(--exclude-claimed)
+    ((since_ns > 0)) && disc_args+=(--since-ns "$since_ns")
+    [[ -n $ledger_path ]] && disc_args+=(--ledger "$ledger_path" --claim)
+    session_id=$("$0" discover-session "$provider" "$directory" "" "${disc_args[@]}" || true)
     if [[ -n $session_id ]]; then
-      tmux set-option -q -t "$session" @aw_provider_session_id "$session_id"
+      tmux set-option -q -t "=$clean_sess" @aw_provider_session_id "$session_id" 2>/dev/null || true
       printf '%s\n' "$session_id"
     fi
     ;;
@@ -421,7 +446,24 @@ case "$cmd" in
     [[ $interval =~ ^[0-9]+$ && $interval -ge 5 ]] || interval=15
     workspace_root=$(aw_workspace_root "$workspace_id") || aw_die "unknown workspace: $workspace_id"
     signature_file="$workspace_root/.orchestrator/.state-signature"
+    idle_ticks=0
     while :; do
+      live_ws_sessions=$(tmux list-sessions -F $'#{@aw_workspace_id}\t#{@aw_role}' 2>/dev/null | awk -F '\t' -v id="$workspace_id" '$1==id && $2!="panel" {c++} END {print c+0}')
+      active_ws_tasks=0
+      while IFS= read -r st_file; do
+        if jq -e '.status == "active" or .status == "awaiting_configuration" or .status == "awaiting_review" or .status == "awaiting_integration"' "$st_file" >/dev/null 2>&1; then
+          active_ws_tasks=$((active_ws_tasks + 1))
+        fi
+      done < <(find "$workspace_root/.coordination" -mindepth 2 -maxdepth 2 -name state.json -type f -print 2>/dev/null)
+      if ((live_ws_sessions == 0 && active_ws_tasks == 0)); then
+        idle_ticks=$((idle_ticks + 1))
+        if ((idle_ticks >= 2)); then
+          "$0" monitor-stop "$workspace_id" >/dev/null 2>&1 || true
+          exit 0
+        fi
+      else
+        idle_ticks=0
+      fi
       "$0" routing "$workspace_id" reconcile >/dev/null 2>&1 || true
       "$0" agents "$workspace_id" reconcile >/dev/null 2>&1 || true
       "$0" reconcile-dispatch "$workspace_id" >/dev/null 2>&1 || true

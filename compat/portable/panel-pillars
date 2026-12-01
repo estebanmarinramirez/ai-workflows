@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# Switch instantly between live pillar panels or launch an idle sibling pillar (Ctrl-a w).
+
+set -euo pipefail
+
+script_dir=$(cd "$(dirname "$0")" && pwd)
+for extra_dir in "$HOME/.local/bin" "$HOME/.local/share/mise/shims" "$HOME/.cargo/bin" "/opt/homebrew/bin"; do
+  [[ -d $extra_dir && ":$PATH:" != *":$extra_dir:"* ]] && PATH="$PATH:$extra_dir"
+done
+export PATH
+
+resolve_current_panel() {
+  local arg=${1:-}
+  if [[ -n $arg ]]; then
+    printf '%s' "$arg"
+  else
+    tmux display-message -p '#S' 2>/dev/null || true
+  fi
+}
+
+list_pillar_entries() {
+  local current_panel
+  current_panel=$(resolve_current_panel "${1:-}")
+  local current_repo=''
+  if [[ -n $current_panel ]]; then
+    current_repo=$(tmux show-option -qv -t "=$current_panel" @aw_repository 2>/dev/null || true)
+  fi
+  if [[ -z $current_repo ]]; then
+    current_repo=$(git -C "$PWD" rev-parse --show-toplevel 2>/dev/null || true)
+  fi
+
+  declare -A worker_counts=()
+  declare -A live_panels_by_wid=()
+  declare -A panel_mode_by_wid=()
+  declare -A panel_repo_by_wid=()
+  declare -A panel_set_by_wid=()
+  declare -A panel_pillar_by_wid=()
+  local live_wids=()
+
+  while IFS=$'\t' read -r s_name s_wid s_role s_pillar s_set s_mode s_repo; do
+    [[ -n $s_name && -n $s_wid ]] || continue
+    if [[ $s_role == panel ]]; then
+      live_panels_by_wid["$s_wid"]=$s_name
+      panel_mode_by_wid["$s_wid"]=${s_mode:-grid}
+      panel_repo_by_wid["$s_wid"]=$s_repo
+      panel_set_by_wid["$s_wid"]=${s_set:-default}
+      panel_pillar_by_wid["$s_wid"]=$s_pillar
+      live_wids+=("$s_wid")
+    else
+      worker_counts["$s_wid"]=$(( ${worker_counts[$s_wid]:-0} + 1 ))
+    fi
+  done < <(tmux list-sessions -F $'#{session_name}\t#{@aw_workspace_id}\t#{@aw_role}\t#{@aw_pillar}\t#{@aw_set}\t#{@aw_launch_mode}\t#{@aw_repository}' 2>/dev/null || true)
+
+  declare -A seen_wids=()
+  local wid p_sess count repo_base label status_tag mode_tag
+  for wid in "${live_wids[@]}"; do
+    [[ -z ${seen_wids[$wid]:-} ]] || continue
+    seen_wids["$wid"]=1
+    p_sess=${live_panels_by_wid[$wid]}
+    count=${worker_counts[$wid]:-0}
+    repo_base=$(basename "${panel_repo_by_wid[$wid]:-repo}")
+    mode_tag=${panel_mode_by_wid[$wid]:-solo}
+    if [[ -n ${panel_pillar_by_wid[$wid]:-} ]]; then
+      label="$repo_base / pillar/${panel_pillar_by_wid[$wid]}"
+    else
+      label="$repo_base / ${panel_set_by_wid[$wid]:-default}"
+    fi
+    if [[ $p_sess == "$current_panel" ]]; then
+      status_tag="ACTIVE"
+    else
+      status_tag="LIVE"
+    fi
+    printf 'switch\t%s\t\t[%-6s]  %-36s  mode:%-5s  agents:%d  (%s)\n' \
+      "$p_sess" "$status_tag" "$label" "$mode_tag" "$count" "$wid"
+  done
+
+  if [[ -n $current_repo ]] && command -v agent-workspaces >/dev/null 2>&1; then
+    local repo_base_cur
+    repo_base_cur=$(basename "$current_repo")
+    while IFS=$'\t' read -r p_name p_branch p_wid p_path; do
+      [[ -n $p_name && -n $p_wid ]] || continue
+      [[ -z ${seen_wids[$p_wid]:-} ]] || continue
+      [[ $p_name != experience ]] || continue
+      seen_wids["$p_wid"]=1
+      printf 'open\t%s\t%s\t[IDLE  ]  %-36s  branch:%-18s  (%s)\n' \
+        "$current_repo" "$p_name" "$repo_base_cur / pillar/$p_name" "$p_branch" "$p_path"
+    done < <(agent-workspaces pillars "$current_repo" 2>/dev/null || true)
+  fi
+}
+
+interactive_popup() {
+  local current_panel
+  current_panel=$(resolve_current_panel "${1:-}")
+  local rows=() line
+  while IFS= read -r line; do
+    [[ -n $line ]] && rows+=("$line")
+  done < <(list_pillar_entries "$current_panel")
+
+  if ((${#rows[@]} == 0)); then
+    printf 'No live workspace panels or sibling pillars discovered.\n'
+    read -r -p 'Press Enter to close...' _
+    return 0
+  fi
+
+  local picked action arg1 arg2
+  picked=$(printf '%s\n' "${rows[@]}" | fzf \
+    --delimiter=$'\t' \
+    --with-nth=4 \
+    --layout=reverse \
+    --no-border \
+    --info=inline-right \
+    --highlight-line \
+    --pointer='>' \
+    --prompt='Pillars > ' \
+    --header='Enter switches to LIVE panel or launches IDLE pillar (solo) · Esc to close') || return 0
+
+  IFS=$'\t' read -r action arg1 arg2 _ <<<"$picked"
+  case "$action" in
+    switch)
+      [[ -n $arg1 ]] && tmux switch-client -t "=$arg1"
+      ;;
+    open)
+      if [[ -x $script_dir/workspaces-open ]]; then
+        exec "$script_dir/workspaces-open" "$arg1" --pillar "$arg2" --mode solo --yes
+      elif command -v workspaces-open >/dev/null 2>&1; then
+        exec workspaces-open "$arg1" --pillar "$arg2" --mode solo --yes
+      fi
+      ;;
+  esac
+}
+
+install_binding() {
+  local self_bin="$script_dir/$(basename "$0")" runner='' existing popup_cmd
+  if [[ -x $self_bin ]]; then
+    runner=$(printf '%q' "$self_bin")
+  elif [[ -f $self_bin ]]; then
+    runner="bash $(printf '%q' "$self_bin")"
+  elif self_bin=$(command -v panel-pillars 2>/dev/null || true) && [[ -n $self_bin ]]; then
+    runner=$(printf '%q' "$self_bin")
+  fi
+  [[ -n $runner ]] || return 0
+
+  existing=$(tmux list-keys -T prefix w 2>/dev/null || true)
+  if [[ -z $existing || $existing == *choose-tree* || $existing == *panel-pillars* ]]; then
+    popup_cmd="display-popup -E -w 96 -h 24 $runner popup '#{session_name}'"
+    tmux bind-key -T prefix w if-shell -F '#{==:#{@aw_role},panel}' "$popup_cmd" 'choose-tree -Zw'
+  fi
+}
+
+cmd=${1:-popup}
+shift || true
+case "$cmd" in
+  popup) interactive_popup "${1:-}" ;;
+  list) list_pillar_entries "${1:-}" ;;
+  install-binding) install_binding ;;
+  -h|--help|help)
+    printf 'Usage: panel-pillars [popup [PANEL_SESSION] | list [PANEL_SESSION] | install-binding]\n'
+    ;;
+  *)
+    printf 'Unknown panel-pillars subcommand: %s\n' "$cmd" >&2
+    exit 2
+    ;;
+esac

@@ -76,7 +76,8 @@
         "scripts/ops/**",
         "supply-chain/**",
         ".github/**",
-        "docs/pillars/platform.md"
+        "docs/pillars/platform.md",
+        "docs/ops/**"
       ],
       "mcp_servers": {},
       "python_env": null
@@ -103,7 +104,9 @@
         "crates/experiment-replay/**",
         "crates/pipeline-replay/**",
         "crates/bounded-search/**",
-        "docs/pillars/research.md"
+        "docs/pillars/research.md",
+        "scripts/research/**",
+        "docs/research/**"
       ],
       "mcp_servers": {
         "brain-rag": {

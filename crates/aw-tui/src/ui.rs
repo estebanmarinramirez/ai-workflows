@@ -1943,6 +1943,7 @@ fn draw_help_modal(
     )));
     let tmux_shortcuts: &[(&str, &str)] = &[
         ("Ctrl+A  ?", "Open Tmux Hotkey Reference & interactive command popup"),
+        ("Ctrl+A  w", "Switch directly between live pillar panels or launch a sibling pillar"),
         ("Ctrl+A  d", "Detach panel (keeps agents running in background; returns to aw-tui)"),
         ("Ctrl+A  x", "End / close all live sessions in this workspace (preserves history)"),
         ("Ctrl+A  s", "Open Session ID inspector, copy ID to clipboard, or resume session"),

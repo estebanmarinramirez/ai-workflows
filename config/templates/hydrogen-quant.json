@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "hydrogen-quant",
+  "label": "Hydrogen quantitative pillar delivery",
+  "description": "Scoped pillar implementation with read-only adversarial causality, NaN/Decimal safety, and seam gate review.",
+  "stage": "execute",
+  "assignments": {
+    "lead": "Implementation lead (pillar-writer) - implement strictly within the assigned pillar seam paths, keep execution_authorized false on all analytical/scanner outputs, format only touched unlisted Rust files, pass cargo check-<pillar>, cargo test-<pillar>, xtask layering, and xtask budgets, and commit with explicit file paths.",
+    "reviewer": "Architecture & governance reviewer (pillar-reader, read-only) - verify live-trading separation, venue-native symbol preservation, sealed-holdout price-blindness, zero crates/tui/** edits on macOS, and API/schema compatibility without modifying files.",
+    "verifier": "Adversarial quantitative & numerical verifier (pillar-reader, read-only) - audit every diff line for 1-bar contemporaneous lookahead leaks (enforce pre-bar regime[t-1] conditioning), IEEE-754 NaN/Inf/-0.0 fallthroughs, unchecked rust_decimal::Decimal overflow on extreme wire inputs, rename/committed seam escapes, and independent gate reproducibility."
+  },
+  "required_evidence": [
+    "Zero lookahead / prefix-truncation causality test",
+    "NaN, Inf, -0.0, and Decimal boundary regression tests",
+    "Zero crates/tui/** edits and seam boundary verification",
+    "cargo check-<pillar>, cargo test-<pillar>, cargo xtask layering, cargo xtask budgets, and git diff --check"
+  ]
+}

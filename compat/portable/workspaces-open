@@ -351,6 +351,13 @@ if ((prepare_only == 0 && non_interactive == 0)) && [[ -t 0 && -t 1 ]] && \
   elif command -v panel-help >/dev/null 2>&1; then
     panel-help install-binding || true
   fi
+  if [[ -x $script_dir/panel-pillars ]]; then
+    "$script_dir/panel-pillars" install-binding || true
+  elif [[ -f $script_dir/panel-pillars ]]; then
+    bash "$script_dir/panel-pillars" install-binding || true
+  elif command -v panel-pillars >/dev/null 2>&1; then
+    panel-pillars install-binding || true
+  fi
           attach_or_switch "$panel_session"
         fi
         existing_inner=$(tmux list-sessions -F $'#{session_name}\t#{@aw_workspace_id}' 2>/dev/null | awk -F '\t' -v id="$workspace_id" '$2==id {print $1; exit}')
@@ -878,6 +885,32 @@ if ((reconfigure_live == 1)); then
   done < <(tmux list-sessions -F $'#{session_name}\t#{@aw_workspace_id}' 2>/dev/null || true)
 fi
 
+ledger_file="$root/.coordination/session-ledger.json"
+python3 -c '
+import json, os, sys, tempfile
+from pathlib import Path
+p = Path(sys.argv[1])
+wid, pillar = sys.argv[2], sys.argv[3]
+p.parent.mkdir(parents=True, exist_ok=True)
+doc = {}
+if p.is_file():
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            doc = raw
+    except Exception:
+        doc = {}
+doc.setdefault("schema_version", 1)
+doc["workspace_id"] = wid
+if pillar:
+    doc["pillar"] = pillar
+doc.setdefault("claims", {})
+with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=p.parent, prefix=".session-ledger.", suffix=".tmp", delete=False) as tf:
+    tf.write(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    tmp = tf.name
+os.replace(tmp, p)
+' "$ledger_file" "$workspace_id" "$pillar_name"
+
 declare -A session_initial_sids=()
 for ((idx=0; idx<${#roles[@]}; idx++)); do
   role=${roles[$idx]}
@@ -932,8 +965,10 @@ for ((idx=0; idx<${#roles[@]}; idx++)); do
       [[ -z $py_env_val ]] || env_prefix+=" AW_PYTHON_ENV=$(printf %q "$py_env_val")"
     fi
 
+    spawn_ns=$(python3 -c 'import time; print(time.time_ns())' 2>/dev/null || printf '0')
+    ((idx > 0)) && sleep 0.25
     shell_bin=${SHELL:-/bin/zsh}
-    wrapped_cmd="$env_prefix $command; agent-workspaces remember-session $(printf %q "$session") $(printf %q "$provider") $(printf %q "$path") >/dev/null 2>&1 || true; exec $(printf %q "$shell_bin")"
+    wrapped_cmd="$env_prefix $command; agent-workspaces remember-session $(printf %q "$session") $(printf %q "$provider") $(printf %q "$path") --role $(printf %q "$role") --ledger $(printf %q "$ledger_file") --since-ns $(printf %q "$spawn_ns") >/dev/null 2>&1 || true; exec $(printf %q "$shell_bin")"
     tmux new-session -d -s "$session" -c "$path" bash -lc "$wrapped_cmd"
 
     resolved_model=$(resolve_effective_model "$provider" "$role" "$model_arg")
@@ -960,9 +995,10 @@ for ((idx=0; idx<${#roles[@]}; idx++)); do
       tmux set-option -q -t "$session" @aw_provider_session_id "$initial_sid"
       session_initial_sids["$session"]=$initial_sid
     elif [[ ${AW_NO_BG_POLL:-0} != 1 ]]; then
+      poll_delay=$((3 + idx))
       (
-        sleep 4
-        agent-workspaces remember-session "$session" "$provider" "$path" >/dev/null 2>&1 || true
+        sleep "$poll_delay"
+        agent-workspaces remember-session "$session" "$provider" "$path" --role "$role" --ledger "$ledger_file" --since-ns "$spawn_ns" >/dev/null 2>&1 || true
         run_panel_sessions_helper refresh "$panel_session" >/dev/null 2>&1 || true
       ) </dev/null >/dev/null 2>&1 &
       disown 2>/dev/null || true
@@ -1006,8 +1042,10 @@ if ((spawn_orchestrator == 1)); then
     esac
     orch_env="AW_WORKSPACE_ID=$(printf %q "$workspace_id") AW_COORDINATION_DIR=$(printf %q "$root/.coordination") AW_ORCHESTRATOR_DIR=$(printf %q "$root/.orchestrator")"
     [[ -z $pillar_name ]] || orch_env+=" AW_PILLAR=$(printf %q "$pillar_name")"
+    orch_spawn_ns=$(python3 -c 'import time; print(time.time_ns())' 2>/dev/null || printf '0')
+    sleep 0.25
     shell_bin=${SHELL:-/bin/zsh}
-    orch_wrapped="$orch_env $command; agent-workspaces remember-session $(printf %q "$orchestrator_session") $(printf %q "$orchestrator_provider") $(printf %q "$orchestrator_cwd") >/dev/null 2>&1 || true; exec $(printf %q "$shell_bin")"
+    orch_wrapped="$orch_env $command; agent-workspaces remember-session $(printf %q "$orchestrator_session") $(printf %q "$orchestrator_provider") $(printf %q "$orchestrator_cwd") --role orchestrator --ledger $(printf %q "$ledger_file") --since-ns $(printf %q "$orch_spawn_ns") >/dev/null 2>&1 || true; exec $(printf %q "$shell_bin")"
 
     tmux new-session -d -s "$orchestrator_session" -c "$orchestrator_cwd" bash -lc "$orch_wrapped"
 
@@ -1033,8 +1071,8 @@ if ((spawn_orchestrator == 1)); then
     fi
     if [[ ${AW_NO_BG_POLL:-0} != 1 ]]; then
       (
-        sleep 4
-        agent-workspaces remember-session "$orchestrator_session" "$orchestrator_provider" "$orchestrator_cwd" >/dev/null 2>&1 || true
+        sleep 7
+        agent-workspaces remember-session "$orchestrator_session" "$orchestrator_provider" "$orchestrator_cwd" --role orchestrator --ledger "$ledger_file" --since-ns "$orch_spawn_ns" >/dev/null 2>&1 || true
         run_panel_sessions_helper refresh "$panel_session" >/dev/null 2>&1 || true
       ) </dev/null >/dev/null 2>&1 &
       disown 2>/dev/null || true
@@ -1082,7 +1120,7 @@ if ((is_darwin_panel == 1)); then
   fi
 
   status_left_val=" AW · $repo_name/$set_slug [$launch_mode] "
-  status_right_val=" ^A ? hotkeys · ^A s sessions · ^A a agents · ^A t theme · ^A z zoom · ^A x end · ^A d detach "
+  status_right_val=" ^A ? hotkeys · ^A w pillars · ^A s sessions · ^A a agents · ^A t theme · ^A z zoom · ^A x end · ^A d detach "
 
   if ! tmux has-session -t "=$panel_session" 2>/dev/null; then
     for ((index=0; index<${#panel_roles[@]}; index++)); do
@@ -1107,7 +1145,7 @@ if ((is_darwin_panel == 1)); then
         tmux set-option -q -t "$panel_session" status on
         tmux set-option -q -t "$panel_session" status-position bottom
         tmux set-option -q -t "$panel_session" status-left-length 48
-        tmux set-option -q -t "$panel_session" status-right-length 104
+        tmux set-option -q -t "$panel_session" status-right-length 118
         tmux set-option -q -t "$panel_session" status-left "$status_left_val"
         tmux set-option -q -t "$panel_session" status-right "$status_right_val"
         tmux set-window-option -q -t "$panel_session:agents" window-status-format ""
@@ -1157,6 +1195,13 @@ if ((is_darwin_panel == 1)); then
     bash "$script_dir/panel-help" install-binding || true
   elif command -v panel-help >/dev/null 2>&1; then
     panel-help install-binding || true
+  fi
+  if [[ -x $script_dir/panel-pillars ]]; then
+    "$script_dir/panel-pillars" install-binding || true
+  elif [[ -f $script_dir/panel-pillars ]]; then
+    bash "$script_dir/panel-pillars" install-binding || true
+  elif command -v panel-pillars >/dev/null 2>&1; then
+    panel-pillars install-binding || true
   fi
 
   attach_or_switch "$panel_session"

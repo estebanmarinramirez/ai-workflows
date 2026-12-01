@@ -7,6 +7,7 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 
 hotkey_entries() {
   cat <<'EOF'
+pillars	PANEL	Ctrl-a w	Switch directly between live pillar panels or open an idle pillar
 detach	PANEL	Ctrl-a d	Detach panel (keeps agents running; returns to aw-tui cockpit)
 end	PANEL	Ctrl-a x	End / close all live sessions in this workspace (preserves history)
 sessions	PANEL	Ctrl-a s	Open Session ID browser, copy ID to clipboard, or resume session
@@ -107,6 +108,13 @@ interactive_popup() {
 
   chosen_action=${picked%%$'\t'*}
   case "$chosen_action" in
+    pillars)
+      if [[ -x $script_dir/panel-pillars ]]; then
+        exec "$script_dir/panel-pillars" popup "$panel_session"
+      elif command -v panel-pillars >/dev/null 2>&1; then
+        exec panel-pillars popup "$panel_session"
+      fi
+      ;;
     detach)
       tmux detach-client -s "$panel_session" 2>/dev/null || tmux detach-client 2>/dev/null || true
       ;;

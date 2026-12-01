@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
 import json
+import tempfile
 import os
 from pathlib import Path
 import re
@@ -700,7 +702,39 @@ def _scan_provider(provider: str, target_dir: str = '') -> list[dict]:
     raise ValueError(f'unknown provider: {provider}')
 
 
-def discover(provider_or_directory: str | Path, directory: str | Path | None = None, preferred: str = '') -> str:
+# SESSION_LEDGER_PATCH_V1
+def _read_ledger_doc(ledger_path: Path | None) -> dict:
+    if ledger_path is None or not ledger_path.is_file():
+        return {}
+    try:
+        doc = json.loads(ledger_path.read_text(encoding='utf-8'))
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _other_tmux_sids(provider: str, target_dir: str, exclude_tmux: str = '') -> set[str]:
+    try:
+        out = subprocess.check_output(
+            ['tmux', 'list-sessions', '-F', '#{session_name}\t#{@aw_provider}\t#{@aw_provider_session_id}\t#{@aw_workdir}'],
+            text=True, stderr=subprocess.DEVNULL, timeout=2,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    clean_excl, claimed = exclude_tmux.lstrip('='), set()
+    for line in out.splitlines():
+        parts = [p.strip() for p in line.split('\t')]
+        if len(parts) == 4 and parts[2] and parts[1] == provider and (not clean_excl or parts[0] != clean_excl):
+            if not target_dir or not parts[3] or _paths_match(parts[3], target_dir):
+                claimed.add(parts[2])
+    return claimed
+
+
+def discover(
+    provider_or_directory: str | Path, directory: str | Path | None = None, preferred: str = '',
+    *, exclude_claimed: bool = False, ledger_path: str | Path = '', role: str = '',
+    tmux_session: str = '', claim: bool = False, since_ns: int = 0,
+) -> str:
     """Return best matching session_id for directory.
 
     Supports both:
@@ -721,11 +755,82 @@ def discover(provider_or_directory: str | Path, directory: str | Path | None = N
     else:
         raise ValueError(f'unknown provider: {provider_or_directory}')
 
-    rows = _scan_provider(provider, target_dir)
-    if not rows:
-        return ''
-    candidates = [(row['session_id'] == pref, row['_mtime_ns'], row['_sort_ts'], row['session_id']) for row in rows]
-    return max(candidates)[3]
+    resolved_ledger = Path(ledger_path).expanduser() if str(ledger_path).strip() else (
+        Path(os.environ['AW_COORDINATION_DIR']).expanduser() / 'session-ledger.json'
+        if exclude_claimed and os.environ.get('AW_COORDINATION_DIR') else None
+    )
+
+    def _select() -> str:
+        rows = _scan_provider(provider, target_dir)
+        if not rows:
+            return ''
+        ledger_doc = _read_ledger_doc(resolved_ledger)
+        raw_claims = ledger_doc.get('claims')
+        claims = dict(raw_claims) if isinstance(raw_claims, dict) else {}
+        role_key = role.strip() or tmux_session.lstrip('=').strip()
+        if role_key and isinstance(claims.get(role_key), dict) and claims[role_key].get('provider') == provider:
+            ex_sid = str(claims[role_key].get('session_id') or '')
+            other_sids = {str(v.get('session_id')) for k, v in claims.items() if k != role_key and isinstance(v, dict) and v.get('session_id')}
+            if ex_sid and ex_sid not in other_sids and any(r['session_id'] == ex_sid for r in rows):
+                return ex_sid
+        excluded: set[str] = set()
+        if exclude_claimed or claim:
+            excluded.update(str(v.get('session_id')) for k, v in claims.items() if (not role_key or k != role_key) and isinstance(v, dict) and v.get('session_id'))
+            excluded.update(_other_tmux_sids(provider, target_dir, tmux_session))
+        filtered = [r for r in rows if r['session_id'] == pref or r['session_id'] not in excluded]
+        if not filtered:
+            return ''
+        if claim and not pref:
+            filtered.sort(
+                key=lambda r: (r['_mtime_ns'] >= since_ns if since_ns > 0 else True, r['_mtime_ns'], r['_sort_ts'], r['session_id']),
+                reverse=True,
+            )
+            chosen = filtered[0]['session_id']
+        else:
+            chosen = max((r['session_id'] == pref, r['_mtime_ns'], r['_sort_ts'], r['session_id']) for r in filtered)[3]
+        if claim and resolved_ledger is not None and role_key:
+            now_str = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            prev_role = dict(claims[role_key]) if isinstance(claims.get(role_key), dict) else {}
+            clean_tmux = tmux_session.lstrip('=').strip() or str(prev_role.get('tmux_session') or '')
+            canon_wt = _canonical_dir(target_dir) or str(prev_role.get('worktree') or '')
+            updated_role = dict(prev_role)
+            updated_role.update({
+                'role': role_key, 'provider': provider, 'session_id': chosen,
+                'tmux_session': clean_tmux, 'worktree': canon_wt, 'claimed_at': now_str,
+            })
+            claims[role_key] = updated_role
+            out_doc = dict(ledger_doc)
+            out_doc.setdefault('schema_version', 1)
+            out_doc['updated_at'] = now_str
+            out_doc['claims'] = claims
+            resolved_ledger.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode='w', encoding='utf-8', dir=resolved_ledger.parent,
+                    prefix=f'.{resolved_ledger.name}.', suffix='.tmp', delete=False,
+                ) as tf:
+                    tmp_path = Path(tf.name)
+                    tf.write(json.dumps(out_doc, indent=2, sort_keys=True) + '\n')
+                os.replace(tmp_path, resolved_ledger)
+            except BaseException:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+                raise
+        return chosen
+
+    if claim and resolved_ledger is not None:
+        lock_file = resolved_ledger.parent / '.session-ledger.lock'
+        lock_file.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+        fd = os.open(lock_file, flags, 0o600)
+        with os.fdopen(fd, 'a+', encoding='utf-8') as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            try:
+                return _select()
+            finally:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+    return _select()
 
 
 def list_sessions(directory: str | Path = '', provider: str = '', limit: int = 30) -> list[dict]:
@@ -795,6 +900,12 @@ def _cli_main(argv: list[str]) -> int:
     disc.add_argument('provider')
     disc.add_argument('directory')
     disc.add_argument('preferred', nargs='?', default='')
+    disc.add_argument('--exclude-claimed', action='store_true', dest='exclude_claimed')
+    disc.add_argument('--ledger', default='', dest='ledger_path')
+    disc.add_argument('--role', default='')
+    disc.add_argument('--tmux-session', default='', dest='tmux_session')
+    disc.add_argument('--claim', action='store_true')
+    disc.add_argument('--since-ns', type=int, default=0, dest='since_ns')
 
     lst = sub.add_parser('list')
     lst.add_argument('directory', nargs='?', default='')
@@ -806,7 +917,7 @@ def _cli_main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     try:
         if args.subcommand == 'discover':
-            found = discover(args.provider, args.directory, args.preferred)
+            found = discover(args.provider, args.directory, args.preferred, exclude_claimed=args.exclude_claimed, ledger_path=args.ledger_path, role=args.role, tmux_session=args.tmux_session, claim=args.claim, since_ns=args.since_ns)
             if found:
                 print(found)
             return 0

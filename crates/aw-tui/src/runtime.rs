@@ -683,6 +683,13 @@ async fn kill_tmux_session_async(
                             .output()
                             .await;
                     }
+                    let aw_bin = resolve_aw_binary("agent-workspaces", false);
+                    let _ = TokioCommand::new(&aw_bin)
+                        .args(["monitor-stop", wid])
+                        .stdin(Stdio::null())
+                        .env("PATH", enriched_path_env())
+                        .output()
+                        .await;
                 }
             }
         }
@@ -710,6 +717,7 @@ async fn run_verifier_async(
         .arg(stage.as_str())
         .arg("--worktree")
         .arg(&worktree)
+        .arg("--enforce-seam")
         .env("CARGO_INCREMENTAL", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdout(Stdio::piped())

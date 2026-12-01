@@ -48,6 +48,7 @@ mkdir -p "$app_root" "$config_root/providers" "$config_root/instructions" "$conf
 [[ ! -d $app_root/bin ]] || cp -a "$app_root" "$backup_root/app"
 cp -a "$root/bin" "$root/lib" "$root/schemas" "$root/packaging" "$app_root/"
 cp -a "$root/examples" "$root/docs" "$app_root/"
+cp "$root/VERSION" "$root/README.md" "$app_root/"
 mkdir -p "$app_root/compat/bin"
 cp -a "$root/compat/macos" "$root/compat/portable" "$app_root/compat/"
 for portable_bin in agent-workspaces-agents agent-workspaces-prompt; do

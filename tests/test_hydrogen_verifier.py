@@ -354,6 +354,40 @@ class HydrogenVerifierTests(unittest.TestCase):
                 self.assertIsInstance(doc["profiles"][req_profile], list)
                 self.assertTrue(doc["profiles"][req_profile])
 
+    def test_enforce_seam_catches_committed_diff_and_git_mv_rename_source(self) -> None:
+        repo = self.base / "seam-repo"
+        (repo / "crates" / "tui" / "src").mkdir(parents=True)
+        (repo / "crates" / "scanner" / "src").mkdir(parents=True)
+        subprocess.run(["git", "-C", str(repo), "init", "-b", "main", "--quiet"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+        (repo / "crates" / "tui" / "src" / "app.rs").write_text("pub fn ui() {}\n")
+        (repo / "crates" / "scanner" / "src" / "lib.rs").write_text("pub fn scan() {}\n")
+        subprocess.run(["git", "-C", str(repo), "add", "--", "crates/tui/src/app.rs", "crates/scanner/src/lib.rs"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "--quiet", "-m", "init"], check=True)
+
+        subprocess.run(["git", "-C", str(repo), "checkout", "-b", "pillar/strategies", "--quiet"], check=True)
+        # Committed edit inside allowed strategies seam passes seam check
+        (repo / "crates" / "scanner" / "src" / "lib.rs").write_text("pub fn scan() -> u8 { 1 }\n")
+        subprocess.run(["git", "-C", str(repo), "add", "--", "crates/scanner/src/lib.rs"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "--quiet", "-m", "feat(scanner): ok"], check=True)
+
+        ok_seam = hv.check_seam_boundaries(repo, ["strategies"], self.repo_config)
+        self.assertTrue(ok_seam["ok"], ok_seam)
+        self.assertEqual(ok_seam["changed_files"], ["crates/scanner/src/lib.rs"])
+
+        # Staged git mv from crates/tui/src/app.rs -> crates/scanner/src/moved.rs must catch source path
+        subprocess.run(
+            ["git", "-C", str(repo), "mv", "crates/tui/src/app.rs", "crates/scanner/src/moved.rs"],
+            check=True,
+        )
+        rejected = hv.verify(
+            pillar="strategies", stage="execute", worktree=repo, enforce_seam=True
+        )
+        self.assertFalse(rejected["accepted"])
+        self.assertEqual(rejected["exit_code"], 1)
+        self.assertEqual(rejected["failed_step"], "seam-boundary-check")
+
 
 if __name__ == "__main__":
     unittest.main()

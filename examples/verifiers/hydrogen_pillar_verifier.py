@@ -63,6 +63,7 @@ DEFAULT_SEAMS: dict[str, dict[str, Any]] = {
             "supply-chain/**",
             ".github/**",
             "docs/pillars/platform.md",
+            "docs/ops/**",
         ],
         "mcp_servers": {},
         "python_env": None,
@@ -83,6 +84,8 @@ DEFAULT_SEAMS: dict[str, dict[str, Any]] = {
             "crates/pipeline-replay/**",
             "crates/bounded-search/**",
             "docs/pillars/research.md",
+            "scripts/research/**",
+            "docs/research/**",
         ],
         "mcp_servers": {
             "brain-rag": {"path": "/Users/hyper-dev/Developer/legacy-extract/brain-rag"}
@@ -434,10 +437,36 @@ def _detect_worktree_pillar(
     return normalize_pillar(branch, valid_pillars)
 
 
+def _parse_porcelain_paths(status_output: str) -> list[str]:
+    paths: list[str] = []
+    for raw in status_output.splitlines():
+        if len(raw) < 4:
+            continue
+        code = raw[:2]
+        rest = raw[3:].strip()
+        if not rest:
+            continue
+        if ("R" in code or "C" in code) and " -> " in rest:
+            old_p, new_p = rest.split(" -> ", 1)
+            for candidate in (old_p.strip().strip('"'), new_p.strip().strip('"')):
+                if candidate and candidate not in paths:
+                    paths.append(candidate)
+        else:
+            cleaned = rest.strip('"')
+            if cleaned and cleaned not in paths:
+                paths.append(cleaned)
+    return paths
+
+
 def _changed_files_between(
-    worktree: Path, baseline_commit: str | None, output_commit: str | None
+    worktree: Path,
+    baseline_commit: str | None,
+    output_commit: str | None,
+    trunk_branch: str | None = None,
+    strict: bool = False,
 ) -> list[str]:
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    collected: list[str] = []
     try:
         if baseline_commit and output_commit and baseline_commit != output_commit:
             out = subprocess.check_output(
@@ -447,6 +476,7 @@ def _changed_files_between(
                     str(worktree),
                     "diff",
                     "--name-only",
+                    "--no-renames",
                     baseline_commit,
                     output_commit,
                 ],
@@ -455,17 +485,145 @@ def _changed_files_between(
                 timeout=15,
                 env=env,
             )
+            for line in out.splitlines():
+                p = line.strip()
+                if p and p not in collected:
+                    collected.append(p)
         else:
-            out = subprocess.check_output(
-                ["git", "-C", str(worktree), "diff", "--name-only", "HEAD"],
+            porcelain = subprocess.check_output(
+                [
+                    "git",
+                    "-C",
+                    str(worktree),
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=normal",
+                ],
                 text=True,
                 stderr=subprocess.DEVNULL,
                 timeout=15,
                 env=env,
             )
-    except (OSError, subprocess.SubprocessError):
+            for p in _parse_porcelain_paths(porcelain):
+                if p not in collected:
+                    collected.append(p)
+
+            base_candidates = [
+                b for b in (trunk_branch, "main", "origin/main") if b
+            ]
+            for base_ref in base_candidates:
+                mb_proc = subprocess.run(
+                    ["git", "-C", str(worktree), "merge-base", base_ref, "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    env=env,
+                    check=False,
+                )
+                if mb_proc.returncode == 0 and mb_proc.stdout.strip():
+                    mb = mb_proc.stdout.strip()
+                    head_proc = subprocess.run(
+                        ["git", "-C", str(worktree), "rev-parse", "HEAD"],
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        env=env,
+                        check=False,
+                    )
+                    if head_proc.returncode == 0 and head_proc.stdout.strip() != mb:
+                        branch_diff = subprocess.check_output(
+                            [
+                                "git",
+                                "-C",
+                                str(worktree),
+                                "diff",
+                                "--name-only",
+                                "--no-renames",
+                                mb,
+                                "HEAD",
+                            ],
+                            text=True,
+                            stderr=subprocess.DEVNULL,
+                            timeout=15,
+                            env=env,
+                        )
+                        for line in branch_diff.splitlines():
+                            p = line.strip()
+                            if p and p not in collected:
+                                collected.append(p)
+                    break
+    except (OSError, subprocess.SubprocessError) as exc:
+        if strict:
+            raise VerifierConfigError(f"git inspection failed in {worktree}: {exc}") from exc
         return []
-    return [line.strip() for line in out.splitlines() if line.strip()]
+    return collected
+
+
+def check_seam_boundaries(
+    worktree: Path,
+    pillars: list[str],
+    repo_config: dict[str, Any],
+    baseline_commit: str | None = None,
+    output_commit: str | None = None,
+    allow_experience: bool = False,
+) -> dict[str, Any]:
+    seams = repo_config.get("seams") or DEFAULT_SEAMS
+    valid_pillars = tuple(repo_config.get("pillars") or PILLARS)
+    trunk_branch = repo_config.get("trunk_branch")
+    changed = _changed_files_between(
+        worktree,
+        baseline_commit,
+        output_commit,
+        trunk_branch=trunk_branch,
+        strict=True,
+    )
+    allowed_patterns: list[str] = []
+    for p in pillars:
+        allowed_patterns.extend(seams.get(p, {}).get("paths", []))
+
+    violations: list[dict[str, str]] = []
+    if "experience" in pillars and not allow_experience and sys.platform == "darwin":
+        violations.append(
+            {
+                "kind": "experience_locked_macos",
+                "path": "crates/tui/**",
+                "detail": "experience pillar (crates/tui/**) is owned by M5 (carbon); pass --allow-experience to override",
+            }
+        )
+
+    for rel in changed:
+        if path_matches_glob(rel, "crates/tui/**") and (
+            "experience" not in pillars or (sys.platform == "darwin" and not allow_experience)
+        ):
+            violations.append(
+                {
+                    "kind": "forbidden_tui_edit",
+                    "path": rel,
+                    "detail": "crates/tui/** modifications are off-limits outside experience pillar",
+                }
+            )
+            continue
+        if any(path_matches_glob(rel, pat) for pat in allowed_patterns):
+            continue
+        owner = match_pillar_for_path(rel, seams, valid_pillars)
+        if owner is None and any(
+            path_matches_glob(rel, pat) for pat in seams.get("shared", {}).get("paths", [])
+        ):
+            owner = "shared"
+        violations.append(
+            {
+                "kind": "seam_escape",
+                "path": rel,
+                "owner": owner or "unmapped",
+                "detail": f"{rel} belongs to {owner or 'unmapped'}, outside {', '.join(pillars)}",
+            }
+        )
+
+    return {
+        "ok": len(violations) == 0,
+        "changed_files": changed,
+        "violations": violations,
+    }
 
 
 def resolve_target_pillars(
@@ -637,6 +795,8 @@ def verify(
     config_path: Path | None = None,
     rustc_wrapper: str | None = None,
     step_timeout: int | None = None,
+    enforce_seam: bool = False,
+    allow_experience: bool = False,
 ) -> dict[str, Any]:
     """Execute Hydrogen pillar verification gates and return structured result JSON."""
     if isinstance(request, (Path, str)):
@@ -689,8 +849,34 @@ def verify(
     steps: list[dict[str, Any]] = []
     failed_step: str | None = None
     infra_error: str | None = None
+    seam_report: dict[str, Any] | None = None
 
-    for item in plan:
+    effective_enforce_seam = enforce_seam or bool(payload.get("enforce_seam"))
+    effective_allow_exp = allow_experience or bool(payload.get("allow_experience"))
+    if effective_enforce_seam:
+        seam_report = check_seam_boundaries(
+            resolved_worktree,
+            pillars,
+            repo_config,
+            baseline_commit=payload.get("baseline_commit"),
+            output_commit=payload.get("output_commit"),
+            allow_experience=effective_allow_exp,
+        )
+        steps.append(
+            {
+                "name": "seam-boundary-check",
+                "pillar": pillars[0],
+                "argv": ["seam-boundary-check", *pillars],
+                "exit_code": 0 if seam_report["ok"] else 1,
+                "wall_seconds": 0.0,
+                "stdout_tail": json.dumps(seam_report),
+                "stderr_tail": "",
+            }
+        )
+        if not seam_report["ok"]:
+            failed_step = "seam-boundary-check"
+
+    for item in ([] if failed_step is not None else plan):
         argv = item["argv"]
         started = time.monotonic()
         try:
@@ -842,6 +1028,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional per-step timeout in seconds",
     )
+    parser.add_argument(
+        "--enforce-seam",
+        action="store_true",
+        help="Validate uncommitted, rename-source, and committed branch diffs against pillar seam globs",
+    )
+    parser.add_argument(
+        "--allow-experience",
+        action="store_true",
+        help="Override macOS lock on experience pillar (crates/tui/**)",
+    )
     return parser
 
 
@@ -857,6 +1053,8 @@ def main(argv: list[str] | None = None) -> int:
             config_path=args.config_path,
             rustc_wrapper=args.rustc_wrapper,
             step_timeout=args.step_timeout,
+            enforce_seam=args.enforce_seam,
+            allow_experience=args.allow_experience,
         )
         print(json.dumps(report, indent=2, allow_nan=False))
         return int(report["exit_code"])
