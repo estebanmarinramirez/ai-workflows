@@ -511,7 +511,100 @@ fn spawn_effect(effect: Effect, tx: mpsc::UnboundedSender<Action>) {
                 let _ = tx.send(Action::SessionKilled(res));
             });
         }
+        Effect::StartFeature {
+            repo_path,
+            slug,
+            pillars,
+            objective,
+        } => {
+            tokio::spawn(async move {
+                let res = run_feature_command(vec![
+                    "feature".to_string(),
+                    "start".to_string(),
+                    repo_path.display().to_string(),
+                    "--slug".to_string(),
+                    slug,
+                    "--pillars".to_string(),
+                    pillars.join(","),
+                    "--objective".to_string(),
+                    objective,
+                    "--json".to_string(),
+                ])
+                .await;
+                let _ = tx.send(Action::FeatureCommandCompleted(res));
+            });
+        }
+        Effect::RunFeatureVerify { repo_path, slug } => {
+            tokio::spawn(async move {
+                let res = run_feature_command(vec![
+                    "feature".to_string(),
+                    "verify".to_string(),
+                    slug,
+                    "--repo".to_string(),
+                    repo_path.display().to_string(),
+                    "--json".to_string(),
+                ])
+                .await;
+                let _ = tx.send(Action::FeatureCommandCompleted(res));
+            });
+        }
+        Effect::RunFeatureLand { repo_path, slug } => {
+            tokio::spawn(async move {
+                let res = run_feature_command(vec![
+                    "feature".to_string(),
+                    "land".to_string(),
+                    slug,
+                    "--repo".to_string(),
+                    repo_path.display().to_string(),
+                    "--ff-clean-pillars".to_string(),
+                    "--json".to_string(),
+                ])
+                .await;
+                let _ = tx.send(Action::FeatureCommandCompleted(res));
+            });
+        }
         Effect::LaunchWorkspace { .. } | Effect::Quit => {}
+    }
+}
+
+fn feature_agent_binary() -> (PathBuf, Option<PathBuf>) {
+    if let Some(root) = locate_ai_workflows_root() {
+        let bin = root.join("bin/agent-workspaces");
+        let lib = root.join("lib/core.sh");
+        if bin.is_file() {
+            let aw_lib = if lib.is_file() { Some(lib) } else { None };
+            return (bin, aw_lib);
+        }
+    }
+    (resolve_aw_binary("agent-workspaces", false), None)
+}
+
+async fn run_feature_command(args: Vec<String>) -> std::result::Result<String, String> {
+    let (bin, aw_lib) = feature_agent_binary();
+    let mut cmd = TokioCommand::new(&bin);
+    cmd.args(&args);
+    if let Some(lib) = aw_lib {
+        cmd.env("AW_LIB", lib);
+    }
+    let output = cmd.output().await.map_err(|err| format!("{}: {err}", bin.display()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    if output.status.success() {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&stdout) {
+            let slug = value.get("slug").and_then(|item| item.as_str()).unwrap_or("feature");
+            let status = value
+                .get("status")
+                .and_then(|item| item.as_str())
+                .unwrap_or("ok");
+            return Ok(format!("{slug} {status}"));
+        }
+        Ok("feature command completed".to_string())
+    } else {
+        let line = stderr
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("feature command failed");
+        Err(line.to_string())
     }
 }
 

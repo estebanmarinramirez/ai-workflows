@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Deserialize;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::providers::{discover_providers, load_tui_prefs, save_tui_prefs, TuiPrefs};
@@ -13,8 +14,9 @@ use crate::sessions::{
     SessionRecord, SessionScanRoots,
 };
 use crate::state::{
-    default_hydrogen_pillars, AgentSlotSummary, CoordinationTaskEntry, McpServerSpec, PillarEntry,
-    RepoEntry, RoleStatusSummary, WorkspaceSnapshot, WorktreeSetEntry, HYDROGEN_PILLAR_NAMES,
+    default_hydrogen_pillars, AgentSlotSummary, CoordinationTaskEntry, FeaturePillarSliceSummary,
+    FeatureWorkflowEntry, McpServerSpec, PillarEntry, RepoEntry, RoleStatusSummary,
+    WorkspaceSnapshot, WorktreeSetEntry, HYDROGEN_PILLAR_NAMES,
 };
 
 pub fn compute_repo_hash(canonical_repo_path: &Path) -> String {
@@ -222,6 +224,158 @@ fn load_repo_overlay_for(
     (None, None)
 }
 
+fn json_string(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn json_paths(value: &Value) -> Vec<String> {
+    value
+        .get("allowed_paths")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn pillar_pairs(value: &Value) -> Vec<(String, Value)> {
+    match value.get("pillars") {
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(name, meta)| (name.clone(), meta.clone()))
+            .collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(|item| {
+                let name = item
+                    .get("pillar")
+                    .and_then(Value::as_str)
+                    .or_else(|| item.get("name").and_then(Value::as_str))?;
+                Some((name.to_string(), item.clone()))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn enrich_slice(summary: &mut FeaturePillarSliceSummary, base: &str) {
+    let path = Path::new(&summary.slice_path);
+    summary.slice_exists = path.is_dir();
+    if !summary.slice_exists {
+        return;
+    }
+    if let Some(head) = run_git_readonly(path, &["rev-parse", "HEAD"]) {
+        summary.head_commit = head;
+    }
+    if !base.is_empty() {
+        let range = format!("{base}..HEAD");
+        if let Some(count) = run_git_readonly(path, &["rev-list", "--count", &range]) {
+            summary.commit_count = count.parse().unwrap_or(0);
+        }
+    }
+    if let Some(porcelain) = run_git_readonly(path, &["status", "--porcelain"]) {
+        summary.dirty_count = porcelain.lines().filter(|line| !line.trim().is_empty()).count();
+    }
+}
+
+/// Parse a feature.json document into a cockpit entry and enrich live slice git state.
+pub fn parse_feature_document(text: &str) -> Option<FeatureWorkflowEntry> {
+    let value: Value = serde_json::from_str(text).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    let union = value.get("union_verification").cloned().unwrap_or(Value::Null);
+    let union_passed = union.get("passed").and_then(Value::as_bool);
+    let slice_heads = union.get("slice_heads").cloned().unwrap_or(Value::Null);
+    let closeout = value.get("closeout").cloned().unwrap_or(Value::Null);
+    let base = json_string(&value, "base_commit");
+    let mut pillars = Vec::new();
+    for (name, meta) in pillar_pairs(&value) {
+        let mut summary = FeaturePillarSliceSummary {
+            name: name.clone(),
+            branch: json_string(&meta, "branch"),
+            slice_path: json_string(&meta, "slice_path"),
+            brief_path: json_string(&meta, "brief_path"),
+            allowed_paths: json_paths(&meta),
+            head_commit: String::new(),
+            commit_count: 0,
+            dirty_count: 0,
+            slice_exists: false,
+            verified: false,
+        };
+        enrich_slice(&mut summary, &base);
+        let recorded = slice_heads
+            .get(&name)
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        summary.verified = union_passed == Some(true)
+            && !recorded.is_empty()
+            && (summary.head_commit.is_empty() || summary.head_commit == recorded);
+        pillars.push(summary);
+    }
+    let outcome = json_string(&closeout, "outcome");
+    let landed = outcome == "landed";
+    Some(FeatureWorkflowEntry {
+        slug: json_string(&value, "slug"),
+        repo_name: json_string(&value, "repo_name"),
+        repo_path: PathBuf::from(json_string(&value, "repository")),
+        status: json_string(&value, "status"),
+        base_commit: base,
+        objective: json_string(&value, "objective"),
+        pillars,
+        landed_commit: landed.then(|| json_string(&closeout, "commit")).filter(|s| !s.is_empty()),
+        landed_branch: landed.then(|| json_string(&closeout, "branch")).filter(|s| !s.is_empty()),
+        union_passed,
+        feature_dir: PathBuf::new(),
+    })
+}
+
+pub fn load_feature_workflow(path: &Path) -> Option<FeatureWorkflowEntry> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut entry = parse_feature_document(&text)?;
+    if let Some(dir) = path.parent() {
+        entry.feature_dir = dir.to_path_buf();
+        for pillar in &mut entry.pillars {
+            if pillar.brief_path.is_empty() {
+                pillar.brief_path = dir.join("briefs").join(format!("{}.md", pillar.name)).display().to_string();
+            }
+        }
+    }
+    Some(entry)
+}
+
+fn discover_features(repositories: &[RepoEntry]) -> Vec<FeatureWorkflowEntry> {
+    let home = data_home();
+    let mut found = Vec::new();
+    for repo in repositories {
+        let hash = compute_repo_hash(&repo.local_path);
+        let dir = home.join(format!("{}-{hash}", repo.name)).join("features");
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path().join("feature.json");
+            if let Some(mut feature) = load_feature_workflow(&path) {
+                feature.repo_path = repo.local_path.clone();
+                if feature.repo_name.is_empty() {
+                    feature.repo_name = repo.name.clone();
+                }
+                found.push(feature);
+            }
+        }
+    }
+    found.sort_by(|left, right| left.slug.cmp(&right.slug));
+    found
+}
+
 pub fn discover_workspace_snapshot(
     explicit_repo: Option<PathBuf>,
     _explicit_pillar: Option<String>,
@@ -373,9 +527,12 @@ pub fn discover_workspace_snapshot(
         &pillars,
     );
 
+    let features = discover_features(&repositories);
+
     WorkspaceSnapshot {
         repositories,
         pillars,
+        features,
         worktree_sets,
         tasks,
         sessions,

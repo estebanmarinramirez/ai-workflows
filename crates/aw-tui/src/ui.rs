@@ -75,6 +75,7 @@ pub fn draw(frame: &mut Frame, state: &AppState, geom: &mut FrameGeometry) {
             DetailTab::Pillars => 42,
             DetailTab::Repos => 42,
             DetailTab::Tasks => 40,
+            DetailTab::Features => 42,
         };
         let horiz = Layout::default()
             .direction(Direction::Horizontal)
@@ -115,6 +116,7 @@ const fn is_modal_mode(mode: InputMode) -> bool {
             | InputMode::Composer
             | InputMode::ThemePicker
             | InputMode::Help
+            | InputMode::FeatureModal
     )
 }
 
@@ -160,6 +162,7 @@ fn draw_compact_cockpit(
         DetailTab::Repos => format!("Repos: {}", state.repositories.len()),
         DetailTab::Sessions => format!("Sessions: {}", state.filtered_sessions.len()),
         DetailTab::Tasks => format!("Tasks: {}", state.tasks.len()),
+        DetailTab::Features => format!("Features: {}", state.features.len()),
     };
     frame.render_widget(
         Paragraph::new(truncate_chars(&summary, rows[1].width as usize))
@@ -211,6 +214,10 @@ fn draw_header_bar(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rec
             format!("[3] Sessions ({sess_count})"),
         ),
         (DetailTab::Tasks, "[4] Tasks".to_string()),
+        (
+            DetailTab::Features,
+            format!("[5] Features ({})", state.features.len()),
+        ),
     ];
 
     for (idx, (tab, label)) in tab_labels.iter().enumerate() {
@@ -306,6 +313,11 @@ fn draw_master_pane(frame: &mut Frame, state: &AppState, theme: &Theme, area: Re
             state.filtered_tasks.len(),
             state.tasks.len()
         ),
+        DetailTab::Features => format!(
+            " Feature Slices ({}/{}) ",
+            state.filtered_features.len(),
+            state.features.len()
+        ),
     };
 
     let block = Block::default()
@@ -346,6 +358,7 @@ fn draw_master_pane(frame: &mut Frame, state: &AppState, theme: &Theme, area: Re
         DetailTab::Repos => draw_repos_list(frame, state, theme, content_area),
         DetailTab::Sessions => draw_sessions_table(frame, state, theme, content_area),
         DetailTab::Tasks => draw_tasks_list(frame, state, theme, content_area),
+        DetailTab::Features => draw_features_list(frame, state, theme, content_area),
     }
 }
 
@@ -653,6 +666,7 @@ fn draw_inspector_pane(
         DetailTab::Repos => " Repository & Worktree Set Inspector ",
         DetailTab::Sessions => " Session ID & Continuity Inspector ",
         DetailTab::Tasks => " Task Ledger, Orchestrator & Gate Output ",
+        DetailTab::Features => " Feature Slice, Seam, and Closeout Inspector ",
     };
 
     let block = Block::default()
@@ -674,6 +688,7 @@ fn draw_inspector_pane(
         DetailTab::Repos => build_repo_inspector_lines(state, theme),
         DetailTab::Sessions => build_session_inspector_lines(state, theme),
         DetailTab::Tasks => build_tasks_and_verifier_lines(state, theme),
+        DetailTab::Features => build_feature_inspector_lines(state, theme),
     };
 
     let paragraph = Paragraph::new(lines)
@@ -1225,6 +1240,17 @@ fn draw_footer_bars(frame: &mut Frame, state: &AppState, theme: &Theme, area: Re
             ("r", "Refresh"),
             ("q", "Quit"),
         ],
+        DetailTab::Features => &[
+            ("?", "Hotkeys"),
+            ("n", "Jumpstart"),
+            ("Enter", "Open Slice"),
+            ("v", "Verify"),
+            ("L", "Land"),
+            ("/", "Filter"),
+            ("[/]", "Scroll"),
+            ("r", "Refresh"),
+            ("q", "Quit"),
+        ],
     };
 
     let mut key_spans: Vec<Span> = vec![Span::raw(" ")];
@@ -1261,6 +1287,7 @@ fn draw_active_modal(
         InputMode::Composer => draw_composer_modal(frame, state, geom, theme, viewport),
         InputMode::ThemePicker => draw_theme_modal(frame, state, geom, palette, theme, viewport),
         InputMode::Help => draw_help_modal(frame, state, geom, theme, viewport),
+        InputMode::FeatureModal => draw_feature_modal(frame, state, geom, theme, viewport),
         InputMode::Normal | InputMode::Filter => {}
     }
 }
@@ -1273,6 +1300,231 @@ fn centered_modal_rect(viewport: Rect, pct_w: u16, pct_h: u16, min_w: u16, min_h
     let x = viewport.x + viewport.width.saturating_sub(w) / 2;
     let y = viewport.y + viewport.height.saturating_sub(h) / 2;
     Rect::new(x, y, w, h).intersection(viewport)
+}
+
+fn feature_status_badge(status: &str) -> &'static str {
+    match status {
+        "verified" => "[VERIFIED]",
+        "active" => "[ACTIVE]",
+        "landed" => "[LANDED]",
+        "parked" => "[PARKED]",
+        "dropped" => "[DROPPED]",
+        _ => "[FEATURE]",
+    }
+}
+
+fn draw_features_list(frame: &mut Frame, state: &AppState, theme: &Theme, area: Rect) {
+    if state.filtered_features.is_empty() {
+        frame.render_widget(
+            Paragraph::new(" No feature slices. Press n to jumpstart one.")
+                .style(theme.muted_style()),
+            area,
+        );
+        return;
+    }
+    let visible_rows = area.height as usize;
+    let offset = scroll_window_offset(state.feature_selected_pos, visible_rows);
+    let mut items = Vec::new();
+    for (vis_idx, scored) in state.filtered_features.iter().enumerate().skip(offset) {
+        if vis_idx >= offset + visible_rows {
+            break;
+        }
+        let Some(feature) = state.features.get(scored.index) else {
+            continue;
+        };
+        let selected = vis_idx == state.feature_selected_pos;
+        let row_style = if selected {
+            theme.selected_style()
+        } else {
+            theme.surface_style()
+        };
+        let names = feature
+            .pillars
+            .iter()
+            .map(|pillar| pillar.name.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let line = format!(
+            "{} {}  {}",
+            feature_status_badge(&feature.status),
+            feature.slug,
+            names
+        );
+        items.push(ListItem::new(truncate_chars(&line, area.width as usize)).style(row_style));
+    }
+    frame.render_widget(List::new(items), area);
+}
+
+fn build_feature_inspector_lines<'a>(state: &'a AppState, theme: &Theme) -> Vec<Line<'a>> {
+    let mut lines = Vec::new();
+    let Some(feature) = state.selected_feature() else {
+        lines.push(Line::from("Select a feature or press n to jumpstart one."));
+        return lines;
+    };
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} {}",
+            feature_status_badge(&feature.status),
+            feature.slug
+        ),
+        theme.primary_accent_style(),
+    )));
+    lines.push(Line::from(format!("repo: {}", feature.repo_name)));
+    lines.push(Line::from(format!("path: {}", feature.repo_path.display())));
+    lines.push(Line::from(format!("base: {}", feature.base_commit)));
+    lines.push(Line::from(format!("objective: {}", feature.objective)));
+    if let Some(passed) = feature.union_passed {
+        lines.push(Line::from(format!(
+            "verification: {}",
+            if passed { "passed" } else { "failed" }
+        )));
+    } else {
+        lines.push(Line::from("verification: not recorded"));
+    }
+    if let (Some(branch), Some(commit)) = (&feature.landed_branch, &feature.landed_commit) {
+        lines.push(Line::from(format!("landed: {branch} {commit}")));
+    }
+    lines.push(Line::from(""));
+    for pillar in &feature.pillars {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{}  head={} commits={} dirty={} exists={} verified={}",
+                pillar.name,
+                short_sha(&pillar.head_commit),
+                pillar.commit_count,
+                pillar.dirty_count,
+                if pillar.slice_exists { "yes" } else { "no" },
+                if pillar.verified { "yes" } else { "no" }
+            ),
+            theme.primary_accent_style(),
+        )));
+        if !pillar.branch.is_empty() {
+            lines.push(Line::from(format!("  branch: {}", pillar.branch)));
+        }
+        if !pillar.slice_path.is_empty() {
+            lines.push(Line::from(format!("  slice: {}", pillar.slice_path)));
+        }
+        if !pillar.brief_path.is_empty() {
+            lines.push(Line::from(format!("  brief: {}", pillar.brief_path)));
+        }
+        if pillar.allowed_paths.is_empty() {
+            lines.push(Line::from("  seams: (none recorded)"));
+        } else {
+            lines.push(Line::from(format!(
+                "  seams: {}",
+                pillar.allowed_paths.join(", ")
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(
+        "Enter/o open slice   v verify   L land verified   n jumpstart",
+    ));
+    lines
+}
+
+fn short_sha(sha: &str) -> &str {
+    if sha.len() > 12 {
+        &sha[..12]
+    } else if sha.is_empty() {
+        "-"
+    } else {
+        sha
+    }
+}
+
+fn draw_feature_modal(
+    frame: &mut Frame,
+    state: &AppState,
+    geom: &mut FrameGeometry,
+    theme: &Theme,
+    viewport: Rect,
+) {
+    let modal = centered_modal_rect(viewport, 70, 74, 48, 14);
+    geom.modal = Some(modal);
+    if modal.width == 0 || modal.height == 0 {
+        return;
+    }
+    frame.render_widget(Clear, modal);
+    if modal.width < 20 || modal.height < 6 {
+        frame.render_widget(
+            Paragraph::new(truncate_chars("Jumpstart Feature (Enter/Esc)", modal.width as usize))
+                .style(theme.selected_style()),
+            modal,
+        );
+        return;
+    }
+    let block = Block::default()
+        .title(" Jumpstart Feature ")
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(theme.border_focus_style())
+        .style(theme.surface_style());
+    let inner = block.inner(modal);
+    frame.render_widget(block, modal);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let form = &state.feature_modal;
+    let mut lines = vec![
+        Line::from(format!("repo: {}", form.repo_path.display())),
+        focused_field_line("slug", &form.slug, form.focus == 0, theme),
+        focused_field_line("objective", &form.objective, form.focus == 1, theme),
+        Line::from("pillars (Space toggles, comma list edits):"),
+    ];
+    if form.available.is_empty() {
+        lines.push(Line::from("  (no pillars discovered)"));
+    } else {
+        for (idx, name) in form.available.iter().enumerate() {
+            let mark = if form.selected.get(idx).copied().unwrap_or(false) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            let cursor = if form.focus == 2 && idx == form.pillar_cursor {
+                ">"
+            } else {
+                " "
+            };
+            let style = if form.focus == 2 && idx == form.pillar_cursor {
+                theme.selected_style()
+            } else {
+                theme.surface_style()
+            };
+            lines.push(Line::from(Span::styled(
+                format!("{cursor} {mark} {name}"),
+                style,
+            )));
+        }
+    }
+    if !form.pillar_csv.is_empty() {
+        lines.push(Line::from(format!("csv: {}", form.pillar_csv)));
+    }
+    if !form.error.is_empty() {
+        lines.push(Line::from(Span::styled(
+            form.error.clone(),
+            theme.err_style(),
+        )));
+    }
+    lines.push(Line::from(
+        "Tab/Up/Down move   Space toggle   Enter start   Esc cancel",
+    ));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(theme.surface_style())
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
+}
+
+fn focused_field_line(label: &str, value: &str, focused: bool, theme: &Theme) -> Line<'static> {
+    let cursor = if focused { "_" } else { "" };
+    let text = format!("{label}: {value}{cursor}");
+    if focused {
+        Line::from(Span::styled(text, theme.selected_style()))
+    } else {
+        Line::from(text)
+    }
 }
 
 fn draw_launch_modal(

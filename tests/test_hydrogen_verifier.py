@@ -316,13 +316,74 @@ class HydrogenVerifierTests(unittest.TestCase):
             [
                 ["check-spark"],
                 ["test-spark"],
-                ["xtask", "layering"],
+                ["xtask", "layering", "--base", baseline],
                 ["xtask", "budgets"],
             ],
         )
         for row in invocations:
             self.assertEqual(row["incremental"], "0")
             self.assertEqual(row["wrapper"], "/opt/homebrew/bin/sccache")
+
+    def test_layering_anchor_drift_falls_back_to_unanchored_gate(self) -> None:
+        worktree = self.base / "layering-drift"
+        worktree.mkdir()
+        baseline = "a" * 40
+        calls: list[list[str]] = []
+
+        def fake_run(argv, cwd, env, capture_output, text, timeout, check):
+            calls.append(list(argv))
+            if argv[:4] == ["cargo", "xtask", "layering", "--base"]:
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout="",
+                    stderr="ratchet policy LAYERS changed from approved anchor\n",
+                )
+            return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+        with patch.object(hv.subprocess, "run", side_effect=fake_run):
+            result = hv.verify(
+                {"baseline_commit": baseline, "pillar": "platform"},
+                pillar="platform",
+                stage="verify",
+                worktree=worktree,
+            )
+        self.assertTrue(result["accepted"], result)
+        self.assertIn(["cargo", "xtask", "layering"], calls)
+        self.assertIn(
+            "xtask-layering-anchor-fallback",
+            [step["name"] for step in result["steps"]],
+        )
+
+    def test_layering_anchor_drift_does_not_hide_real_violations(self) -> None:
+        worktree = self.base / "layering-violation"
+        worktree.mkdir()
+        calls: list[list[str]] = []
+
+        def fake_run(argv, cwd, env, capture_output, text, timeout, check):
+            calls.append(list(argv))
+            if argv[:3] == ["cargo", "xtask", "layering"]:
+                return subprocess.CompletedProcess(
+                    argv,
+                    1,
+                    stdout="",
+                    stderr=(
+                        "ratchet policy LAYERS changed from approved anchor\n"
+                        "new layering violation in foo\n"
+                    ),
+                )
+            return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+        with patch.object(hv.subprocess, "run", side_effect=fake_run):
+            result = hv.verify(
+                {"baseline_commit": "b" * 40, "pillar": "platform"},
+                pillar="platform",
+                stage="verify",
+                worktree=worktree,
+            )
+        self.assertFalse(result["accepted"])
+        self.assertEqual(result["failed_step"], "xtask-layering")
+        self.assertNotIn(["cargo", "xtask", "layering"], calls)
 
     def test_provider_profiles_and_schema_contract(self) -> None:
         schema = json.loads((ROOT / "schemas" / "provider.schema.json").read_text())

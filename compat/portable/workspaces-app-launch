@@ -51,7 +51,7 @@ if ((force_new == 0)) && [[ -f $pid_file ]]; then
   rm -f "$pid_file" "$term_file"
 fi
 
-default_dir="$HOME/Developer/in-review/trading-system"
+default_dir="$HOME/Developer"
 if [[ -f $config_file ]] && command -v jq >/dev/null 2>&1; then
   cfg_repo=$(jq -r '.default_repository // empty' "$config_file" 2>/dev/null || true)
   cfg_repo="${cfg_repo/#\~/$HOME}"

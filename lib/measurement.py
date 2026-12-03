@@ -377,7 +377,7 @@ def stage(workspace, role, template, objective, seam='general', difficulty='stan
             provider = next((p for p in config.get('providers', []) if tree.name == p or tree.name.startswith(p + '-')), None)
         if provider is None: continue
         roles[tree.name] = dict(provider=provider, worktree=str(tree.resolve()), state='dispatched' if tree.name == role else 'deferred')
-    if not roles and manifest.get('layout_mode') == 'pillar':
+    if not roles and manifest.get('layout_mode') in ('pillar', 'pillar-slice'):
         default_tree = manifest.get('pillar_path') or ''
         for agent in manifest.get('agents', []):
             slot = agent.get('role')

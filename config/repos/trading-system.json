@@ -77,7 +77,11 @@
         "supply-chain/**",
         ".github/**",
         "docs/pillars/platform.md",
-        "docs/ops/**"
+        "docs/ops/**",
+        "scripts/release/**",
+        "scripts/dev/**",
+        "desktop/**",
+        "start.sh"
       ],
       "mcp_servers": {},
       "python_env": null
@@ -137,7 +141,10 @@
         "bins/market-history-pages-capture/**",
         "bins/market-history-dynamic/**",
         "crates/research/src/model_projects/**",
-        "docs/pillars/ml.md"
+        "docs/pillars/ml.md",
+        "scripts/ml/**",
+        "scripts/research/*ml*",
+        "scripts/research/*ml*/**"
       ],
       "mcp_servers": {},
       "python_env": "/Users/hyper-dev/Developer/ml-envs/ml-lab"
@@ -151,18 +158,25 @@
         "trading-spark",
         "trading-baselines",
         "spark-worker",
-        "conditions-recorder"
+        "conditions-recorder",
+        "trading-spark-contract",
+        "trading-spark-link"
       ],
       "test_crates": [
         "trading-spark",
-        "trading-baselines"
+        "trading-baselines",
+        "trading-spark-contract",
+        "trading-spark-link"
       ],
       "paths": [
         "crates/spark/**",
         "crates/baselines/**",
         "bins/spark-worker/**",
         "bins/conditions-recorder/**",
-        "docs/pillars/spark.md"
+        "docs/pillars/spark.md",
+        "crates/spark-contract/**",
+        "crates/spark-link/**",
+        "deploy/spark/**"
       ],
       "mcp_servers": {},
       "python_env": "/Users/hyper-dev/Developer/ml-envs/llm-lab"

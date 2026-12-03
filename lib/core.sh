@@ -294,7 +294,7 @@ aw_provider_command() {
   if [[ -n $workspace_root && -f $workspace_root/workspace.json && $role != orchestrator ]]; then
     local layout_mode pillar_lead role_assignment
     layout_mode=$(jq -r '.layout_mode // empty' "$workspace_root/workspace.json" 2>/dev/null || true)
-    if [[ $layout_mode == pillar ]]; then
+    if [[ $layout_mode == pillar || $layout_mode == pillar-slice ]]; then
       pillar_lead=''
       if [[ -f $workspace_root/.coordination/agents.json ]]; then
         pillar_lead=$(jq -r '.default_lead // empty' "$workspace_root/.coordination/agents.json" 2>/dev/null || true)

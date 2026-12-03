@@ -64,6 +64,10 @@ DEFAULT_SEAMS: dict[str, dict[str, Any]] = {
             ".github/**",
             "docs/pillars/platform.md",
             "docs/ops/**",
+            "scripts/release/**",
+            "scripts/dev/**",
+            "desktop/**",
+            "start.sh",
         ],
         "mcp_servers": {},
         "python_env": None,
@@ -112,6 +116,9 @@ DEFAULT_SEAMS: dict[str, dict[str, Any]] = {
             "bins/market-history-dynamic/**",
             "crates/research/src/model_projects/**",
             "docs/pillars/ml.md",
+            "scripts/ml/**",
+            "scripts/research/*ml*",
+            "scripts/research/*ml*/**",
         ],
         "mcp_servers": {},
         "python_env": "/Users/hyper-dev/Developer/ml-envs/ml-lab",
@@ -126,14 +133,24 @@ DEFAULT_SEAMS: dict[str, dict[str, Any]] = {
             "trading-baselines",
             "spark-worker",
             "conditions-recorder",
+            "trading-spark-contract",
+            "trading-spark-link",
         ],
-        "test_crates": ["trading-spark", "trading-baselines"],
+        "test_crates": [
+            "trading-spark",
+            "trading-baselines",
+            "trading-spark-contract",
+            "trading-spark-link",
+        ],
         "paths": [
             "crates/spark/**",
             "crates/baselines/**",
             "bins/spark-worker/**",
             "bins/conditions-recorder/**",
             "docs/pillars/spark.md",
+            "crates/spark-contract/**",
+            "crates/spark-link/**",
+            "deploy/spark/**",
         ],
         "mcp_servers": {},
         "python_env": "/Users/hyper-dev/Developer/ml-envs/llm-lab",
@@ -703,6 +720,26 @@ def resolve_pillar_aliases(
     return check_alias, test_alias
 
 
+_LAYERS_DRIFT = "ratchet policy LAYERS changed"
+_HARD_LAYERING = (
+    "new layering violation",
+    "unassigned crate",
+    "spark execution/account plane boundary",
+    "new/restored layering exemption",
+)
+
+
+def _is_full_sha(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 40 and all(c in "0123456789abcdefABCDEF" for c in value)
+
+
+def _layers_anchor_drift_only(stdout: str | None, stderr: str | None) -> bool:
+    blob = f"{stdout or ''}\n{stderr or ''}"
+    if _LAYERS_DRIFT not in blob:
+        return False
+    return not any(token in blob for token in _HARD_LAYERING)
+
+
 def build_command_plan(
     pillars: list[str],
     stage: str,
@@ -736,11 +773,14 @@ def build_command_plan(
         )
 
     if stage in ("verify", "integrate"):
+        layering_argv = ["cargo", "xtask", "layering"]
+        if _is_full_sha(baseline_commit):
+            layering_argv = ["cargo", "xtask", "layering", "--base", baseline_commit]
         plan.append(
             {
                 "name": "xtask-layering",
                 "pillar": None,
-                "argv": ["cargo", "xtask", "layering"],
+                "argv": layering_argv,
             }
         )
         plan.append(
@@ -901,6 +941,79 @@ def verify(
             }
             steps.append(step_record)
             if completed.returncode != 0:
+                if (
+                    item["name"] == "xtask-layering"
+                    and "--base" in argv
+                    and _layers_anchor_drift_only(completed.stdout, completed.stderr)
+                ):
+                    fallback_argv = ["cargo", "xtask", "layering"]
+                    fb_started = time.monotonic()
+                    try:
+                        fallback = subprocess.run(
+                            fallback_argv,
+                            cwd=str(resolved_worktree),
+                            env=exec_env,
+                            capture_output=True,
+                            text=True,
+                            timeout=step_timeout,
+                            check=False,
+                        )
+                        fb_elapsed = round(time.monotonic() - fb_started, 4)
+                        steps.append(
+                            {
+                                "name": "xtask-layering-anchor-fallback",
+                                "pillar": None,
+                                "argv": fallback_argv,
+                                "exit_code": fallback.returncode,
+                                "wall_seconds": fb_elapsed,
+                                "stdout_tail": _tail(fallback.stdout),
+                                "stderr_tail": _tail(fallback.stderr),
+                            }
+                        )
+                        if fallback.returncode == 0:
+                            continue
+                        failed_step = "xtask-layering-anchor-fallback"
+                        break
+                    except subprocess.TimeoutExpired as exc:
+                        fb_elapsed = round(time.monotonic() - fb_started, 4)
+                        steps.append(
+                            {
+                                "name": "xtask-layering-anchor-fallback",
+                                "pillar": None,
+                                "argv": fallback_argv,
+                                "exit_code": None,
+                                "timed_out": True,
+                                "wall_seconds": fb_elapsed,
+                                "stdout_tail": _tail(
+                                    exc.stdout.decode(errors="replace")
+                                    if isinstance(exc.stdout, bytes)
+                                    else exc.stdout
+                                ),
+                                "stderr_tail": _tail(
+                                    exc.stderr.decode(errors="replace")
+                                    if isinstance(exc.stderr, bytes)
+                                    else exc.stderr
+                                ),
+                            }
+                        )
+                        failed_step = "xtask-layering-anchor-fallback"
+                        infra_error = "step timed out: xtask-layering-anchor-fallback"
+                        break
+                    except OSError as exc:
+                        fb_elapsed = round(time.monotonic() - fb_started, 4)
+                        steps.append(
+                            {
+                                "name": "xtask-layering-anchor-fallback",
+                                "pillar": None,
+                                "argv": fallback_argv,
+                                "exit_code": None,
+                                "wall_seconds": fb_elapsed,
+                                "error": str(exc),
+                            }
+                        )
+                        failed_step = "xtask-layering-anchor-fallback"
+                        infra_error = f"command launch failed for 'cargo': {exc}"
+                        break
                 failed_step = item["name"]
                 break
         except subprocess.TimeoutExpired as exc:

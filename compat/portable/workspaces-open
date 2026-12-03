@@ -8,6 +8,9 @@ done
 export PATH
 
 pillar_name=''
+slice_slug=''
+layout_mode=''
+feature_brief=''
 prepare_only=0
 no_attach=0
 explicit_mode=''
@@ -28,6 +31,7 @@ Usage: workspaces-open [REPOSITORY] [SET_NAME] [OPTIONS]
 
 Options:
   --pillar NAME                    Open sibling ../pillars/NAME worktree
+  --slice SLUG                     With --pillar, open isolated slice/<pillar>/<slug>
   --mode <solo|pair|grid>          Launch topology (1 pane, 2 panes, or 4-pane grid)
   --with-orchestrator              Include orchestrator session in solo/pair mode
   --providers <csv>                Worker providers (e.g. agy or agy,claude or agy,claude,grok)
@@ -54,6 +58,14 @@ while (($#)); do
       ;;
     --pillar=*)
       pillar_name=${1#--pillar=}
+      shift
+      ;;
+    --slice)
+      slice_slug=${2:?slice slug required}
+      shift 2
+      ;;
+    --slice=*)
+      slice_slug=${1#--slice=}
       shift
       ;;
     --mode)
@@ -169,6 +181,15 @@ if [[ -n $explicit_mode ]]; then
   esac
 fi
 
+if [[ -n $slice_slug && -z $pillar_name ]]; then
+  printf -- '--slice requires --pillar <name>.\n' >&2
+  exit 2
+fi
+if [[ -n $slice_slug && ! $slice_slug =~ ^[a-z0-9][a-z0-9-]{1,47}$ ]]; then
+  printf 'Invalid slice slug: %s\n' "$slice_slug" >&2
+  exit 2
+fi
+
 if [[ -n $explicit_profile ]]; then
   case "$explicit_profile" in
     pillar-writer|pillar-reader|trusted|safe|yolo) ;;
@@ -205,18 +226,46 @@ if [[ -n $pillar_name ]]; then
   if [[ $(basename "$common_dir") == .git ]]; then
     repository=$(cd "$(dirname "$common_dir")" && pwd -P)
   fi
-  pillar_path="$(cd "$(dirname "$repository")" && pwd -P)/pillars/$pillar_name"
-  [[ -d $pillar_path ]] || { printf 'Pillar worktree not found: %s\n' "$pillar_path" >&2; exit 1; }
-  git -C "$pillar_path" rev-parse --is-inside-work-tree >/dev/null 2>&1 || { printf 'Pillar path is not a Git worktree: %s\n' "$pillar_path" >&2; exit 1; }
-  pillar_common=$(git -C "$pillar_path" rev-parse --git-common-dir)
-  [[ $pillar_common == /* ]] || pillar_common="$pillar_path/$pillar_common"
-  pillar_common=$(cd "$pillar_common" && pwd -P)
-  [[ $pillar_common == "$common_dir" ]] || { printf 'Pillar worktree %s does not belong to %s\n' "$pillar_path" "$repository" >&2; exit 1; }
-  pillar_path=$(cd "$pillar_path" && pwd -P)
-  pillar_branch=$(git -C "$pillar_path" branch --show-current 2>/dev/null || true)
-  [[ -n $pillar_branch ]] || pillar_branch="pillar/$pillar_name"
-  set_slug="pillar-$pillar_name"
-  target_dir="$pillar_path"
+  if [[ -n $slice_slug ]]; then
+    repo_name_early=$(basename "$repository")
+    repo_hash_early=$(printf '%s' "$repository" | shasum -a 256 | cut -c1-10)
+    feature_dir="$data_home/${repo_name_early}-${repo_hash_early}/features/$slice_slug"
+    slice_path="$feature_dir/slices/$pillar_name"
+    if [[ ! -d $slice_path ]]; then
+      aw_feature_bin="$script_dir/../../bin/agent-workspaces"
+      if [[ ! -x $aw_feature_bin ]]; then
+        aw_feature_bin=$(command -v agent-workspaces || true)
+      fi
+      [[ -n $aw_feature_bin ]] || { printf 'agent-workspaces is required to start feature slice %s.\n' "$slice_slug" >&2; exit 1; }
+      "$aw_feature_bin" feature start "$repository" --slug "$slice_slug" --pillars "$pillar_name" --objective "Interactive slice $slice_slug ($pillar_name)" >/dev/null
+    fi
+    [[ -d $slice_path ]] || { printf 'Feature slice worktree not found: %s\n' "$slice_path" >&2; exit 1; }
+    git -C "$slice_path" rev-parse --is-inside-work-tree >/dev/null 2>&1 || { printf 'Feature slice is not a Git worktree: %s\n' "$slice_path" >&2; exit 1; }
+    slice_common=$(git -C "$slice_path" rev-parse --git-common-dir)
+    [[ $slice_common == /* ]] || slice_common="$slice_path/$slice_common"
+    slice_common=$(cd "$slice_common" && pwd -P)
+    [[ $slice_common == "$common_dir" ]] || { printf 'Feature slice %s does not belong to %s\n' "$slice_path" "$repository" >&2; exit 1; }
+    pillar_path=$(cd "$slice_path" && pwd -P)
+    pillar_branch="slice/$pillar_name/$slice_slug"
+    set_slug="slice-$slice_slug-$pillar_name"
+    target_dir="$pillar_path"
+    layout_mode=pillar-slice
+    feature_brief="$feature_dir/briefs/$pillar_name.md"
+  else
+    pillar_path="$(cd "$(dirname "$repository")" && pwd -P)/pillars/$pillar_name"
+    [[ -d $pillar_path ]] || { printf 'Pillar worktree not found: %s\n' "$pillar_path" >&2; exit 1; }
+    git -C "$pillar_path" rev-parse --is-inside-work-tree >/dev/null 2>&1 || { printf 'Pillar path is not a Git worktree: %s\n' "$pillar_path" >&2; exit 1; }
+    pillar_common=$(git -C "$pillar_path" rev-parse --git-common-dir)
+    [[ $pillar_common == /* ]] || pillar_common="$pillar_path/$pillar_common"
+    pillar_common=$(cd "$pillar_common" && pwd -P)
+    [[ $pillar_common == "$common_dir" ]] || { printf 'Pillar worktree %s does not belong to %s\n' "$pillar_path" "$repository" >&2; exit 1; }
+    pillar_path=$(cd "$pillar_path" && pwd -P)
+    pillar_branch=$(git -C "$pillar_path" branch --show-current 2>/dev/null || true)
+    [[ -n $pillar_branch ]] || pillar_branch="pillar/$pillar_name"
+    set_slug="pillar-$pillar_name"
+    target_dir="$pillar_path"
+    layout_mode=pillar
+  fi
 else
   set_name=${set_arg:-default}
   set_slug=$(tr -cs '[:alnum:]_-' '-' <<<"$set_name" | sed 's/^-//;s/-$//')
@@ -790,8 +839,9 @@ if [[ -n $pillar_name ]]; then
     --argjson mcp_servers "$mcp_servers" \
     --argjson python_env "$python_env" \
     --argjson providers "$providers_json" \
+    --arg layout_mode "$layout_mode" \
     --argjson agents "$agents_json" \
-    '{schema_version:2,workspace_id:$id,repository:$repository,set:$set,layout_mode:"pillar",panel_mode:$panel_mode,pillar:$pillar,pillar_path:$pillar_path,pillar_branch:$pillar_branch,seam:$seam,allowed_paths:$allowed_paths,mcp_servers:$mcp_servers,python_env:$python_env,lead:$lead,profile:$profile,layout:"tmux",providers:$providers,agents:$agents,created_at:$created_at,updated_at:$updated_at}' \
+    '{schema_version:2,workspace_id:$id,repository:$repository,set:$set,layout_mode:$layout_mode,panel_mode:$panel_mode,pillar:$pillar,pillar_path:$pillar_path,pillar_branch:$pillar_branch,seam:$seam,allowed_paths:$allowed_paths,mcp_servers:$mcp_servers,python_env:$python_env,lead:$lead,profile:$profile,layout:"tmux",providers:$providers,agents:$agents,created_at:$created_at,updated_at:$updated_at}' \
     >"$root/workspace.json"
 else
   if [[ -f $repository/.git ]]; then
@@ -964,6 +1014,9 @@ for ((idx=0; idx<${#roles[@]}; idx++)); do
       py_env_val=$(jq -r '.python_env // empty' "$root/workspace.json" 2>/dev/null || true)
       [[ -z $py_env_val ]] || env_prefix+=" AW_PYTHON_ENV=$(printf %q "$py_env_val")"
     fi
+    if [[ -n $slice_slug ]]; then
+      env_prefix+=" AW_FEATURE_SLUG=$(printf %q "$slice_slug") AW_FEATURE_BRIEF=$(printf %q "$feature_brief")"
+    fi
 
     spawn_ns=$(python3 -c 'import time; print(time.time_ns())' 2>/dev/null || printf '0')
     ((idx > 0)) && sleep 0.25
@@ -988,7 +1041,7 @@ for ((idx=0; idx<${#roles[@]}; idx++)); do
     tmux set-option -q -t "$session" @aw_set "$set_slug"
     tmux set-option -q -t "$session" @aw_launch_mode "$launch_mode"
     if [[ -n $pillar_name ]]; then
-      tmux set-option -q -t "$session" @aw_layout_mode pillar
+      tmux set-option -q -t "$session" @aw_layout_mode "$layout_mode"
       tmux set-option -q -t "$session" @aw_pillar "$pillar_name"
     fi
     if [[ -n $initial_sid ]]; then
@@ -1042,6 +1095,9 @@ if ((spawn_orchestrator == 1)); then
     esac
     orch_env="AW_WORKSPACE_ID=$(printf %q "$workspace_id") AW_COORDINATION_DIR=$(printf %q "$root/.coordination") AW_ORCHESTRATOR_DIR=$(printf %q "$root/.orchestrator")"
     [[ -z $pillar_name ]] || orch_env+=" AW_PILLAR=$(printf %q "$pillar_name")"
+    if [[ -n $slice_slug ]]; then
+      orch_env+=" AW_FEATURE_SLUG=$(printf %q "$slice_slug") AW_FEATURE_BRIEF=$(printf %q "$feature_brief")"
+    fi
     orch_spawn_ns=$(python3 -c 'import time; print(time.time_ns())' 2>/dev/null || printf '0')
     sleep 0.25
     shell_bin=${SHELL:-/bin/zsh}
@@ -1066,7 +1122,7 @@ if ((spawn_orchestrator == 1)); then
     tmux set-option -q -t "$orchestrator_session" @aw_set "$set_slug"
     tmux set-option -q -t "$orchestrator_session" @aw_launch_mode "$launch_mode"
     if [[ -n $pillar_name ]]; then
-      tmux set-option -q -t "$orchestrator_session" @aw_layout_mode pillar
+      tmux set-option -q -t "$orchestrator_session" @aw_layout_mode "$layout_mode"
       tmux set-option -q -t "$orchestrator_session" @aw_pillar "$pillar_name"
     fi
     if [[ ${AW_NO_BG_POLL:-0} != 1 ]]; then
@@ -1136,7 +1192,7 @@ if ((is_darwin_panel == 1)); then
         tmux set-option -q -t "$panel_session" @aw_repository "$repository"
         tmux set-option -q -t "$panel_session" @aw_set "$set_slug"
         if [[ -n $pillar_name ]]; then
-          tmux set-option -q -t "$panel_session" @aw_layout_mode pillar
+          tmux set-option -q -t "$panel_session" @aw_layout_mode "$layout_mode"
           tmux set-option -q -t "$panel_session" @aw_pillar "$pillar_name"
           tmux set-option -q -t "$panel_session" @aw_pillar_path "$pillar_path"
         fi

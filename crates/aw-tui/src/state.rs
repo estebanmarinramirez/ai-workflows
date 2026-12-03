@@ -263,6 +263,7 @@ pub struct LaunchModalState {
     pub repo_path: PathBuf,
     pub repo_name: String,
     pub pillar: Option<String>,
+    pub slice: Option<String>,
     pub set_name: Option<String>,
     pub workspace_id: String,
     pub branch: String,
@@ -293,6 +294,7 @@ impl Default for LaunchModalState {
             repo_path: PathBuf::from("."),
             repo_name: "workspace".to_string(),
             pillar: None,
+            slice: None,
             set_name: Some("default".to_string()),
             workspace_id: "default:default".to_string(),
             branch: "HEAD".to_string(),
@@ -479,6 +481,7 @@ impl LaunchModalState {
             return WorkspaceLaunchSpec {
                 repo_path: self.repo_path.clone(),
                 pillar: self.pillar.clone(),
+                slice: self.slice.clone(),
                 set_name: if self.pillar.is_none() {
                     self.set_name.clone()
                 } else {
@@ -554,6 +557,7 @@ impl LaunchModalState {
         WorkspaceLaunchSpec {
             repo_path: self.repo_path.clone(),
             pillar: self.pillar.clone(),
+            slice: self.slice.clone(),
             set_name: if self.pillar.is_none() {
                 self.set_name.clone()
             } else {
@@ -657,9 +661,113 @@ impl ComposerState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FeaturePillarSliceSummary {
+    pub name: String,
+    pub branch: String,
+    pub slice_path: String,
+    pub brief_path: String,
+    pub allowed_paths: Vec<String>,
+    pub head_commit: String,
+    pub commit_count: usize,
+    pub dirty_count: usize,
+    pub slice_exists: bool,
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FeatureWorkflowEntry {
+    pub slug: String,
+    pub repo_name: String,
+    pub repo_path: PathBuf,
+    pub status: String,
+    pub base_commit: String,
+    pub objective: String,
+    pub pillars: Vec<FeaturePillarSliceSummary>,
+    pub landed_commit: Option<String>,
+    pub landed_branch: Option<String>,
+    pub union_passed: Option<bool>,
+    pub feature_dir: PathBuf,
+}
+
+impl FeatureWorkflowEntry {
+    pub fn search_blob(&self) -> String {
+        let names = self
+            .pillars
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "{} {} {} {} {}",
+            self.slug, self.status, self.repo_name, self.objective, names
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeatureModalState {
+    pub repo_path: PathBuf,
+    pub slug: String,
+    pub objective: String,
+    pub available: Vec<String>,
+    pub selected: Vec<bool>,
+    pub pillar_cursor: usize,
+    pub pillar_csv: String,
+    pub focus: usize,
+    pub error: String,
+}
+
+impl Default for FeatureModalState {
+    fn default() -> Self {
+        Self {
+            repo_path: PathBuf::from("."),
+            slug: String::new(),
+            objective: String::new(),
+            available: Vec::new(),
+            selected: Vec::new(),
+            pillar_cursor: 0,
+            pillar_csv: String::new(),
+            focus: 0,
+            error: String::new(),
+        }
+    }
+}
+
+impl FeatureModalState {
+    pub fn selected_pillars(&self) -> Vec<String> {
+        self.available
+            .iter()
+            .zip(self.selected.iter())
+            .filter(|(_, on)| **on)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    pub fn rewrite_csv(&mut self) {
+        self.pillar_csv = self.selected_pillars().join(",");
+    }
+
+    pub fn apply_csv(&mut self) {
+        let wanted: Vec<String> = self
+            .pillar_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect();
+        for (idx, name) in self.available.iter().enumerate() {
+            if idx < self.selected.len() {
+                self.selected[idx] = wanted.iter().any(|w| w == &name.to_ascii_lowercase());
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkspaceSnapshot {
     pub repositories: Vec<RepoEntry>,
     pub pillars: Vec<PillarEntry>,
+    pub features: Vec<FeatureWorkflowEntry>,
     pub worktree_sets: Vec<WorktreeSetEntry>,
     pub tasks: Vec<CoordinationTaskEntry>,
     pub sessions: Vec<SessionRecord>,
@@ -678,6 +786,7 @@ pub struct AppState {
     pub explicit_pillar: Option<String>,
     pub repositories: Vec<RepoEntry>,
     pub pillars: Vec<PillarEntry>,
+    pub features: Vec<FeatureWorkflowEntry>,
     pub worktree_sets: Vec<WorktreeSetEntry>,
     pub sessions: Vec<SessionRecord>,
     pub providers: Vec<ProviderSpec>,
@@ -685,7 +794,7 @@ pub struct AppState {
     pub live_panel_by_wid: HashMap<String, String>,
     pub repo_nodes: Vec<RepoListNode>,
     pub sessions_global_scope: bool,
-    pub tab_queries: [String; 4],
+    pub tab_queries: [String; 5],
     pub filter_query: String,
     pub filtered_pillars: Vec<ScoredMatch>,
     pub pillar_selected_pos: usize,
@@ -696,6 +805,9 @@ pub struct AppState {
     pub session_selected_pos: usize,
     pub filtered_tasks: Vec<ScoredMatch>,
     pub task_selected_pos: usize,
+    pub filtered_features: Vec<ScoredMatch>,
+    pub feature_selected_pos: usize,
+    pub feature_modal: FeatureModalState,
     pub active_tab: DetailTab,
     pub detail_scroll: u16,
     pub mode: InputMode,
@@ -756,6 +868,7 @@ impl AppState {
             explicit_pillar: explicit_pillar.clone(),
             repositories,
             pillars,
+            features: Vec::new(),
             worktree_sets: Vec::new(),
             sessions: Vec::new(),
             providers,
@@ -763,7 +876,13 @@ impl AppState {
             live_panel_by_wid: HashMap::new(),
             repo_nodes: Vec::new(),
             sessions_global_scope: false,
-            tab_queries: [String::new(), String::new(), String::new(), String::new()],
+            tab_queries: [
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ],
             filter_query: String::new(),
             filtered_pillars: Vec::new(),
             pillar_selected_pos: 0,
@@ -774,6 +893,9 @@ impl AppState {
             session_selected_pos: 0,
             filtered_tasks: Vec::new(),
             task_selected_pos: 0,
+            filtered_features: Vec::new(),
+            feature_selected_pos: 0,
+            feature_modal: FeatureModalState::default(),
             active_tab: DetailTab::Pillars,
             detail_scroll: 0,
             mode: InputMode::Normal,
@@ -832,6 +954,7 @@ impl AppState {
         self.recompute_repos_filter();
         self.recompute_sessions_filter();
         self.recompute_tasks_filter();
+        self.recompute_features_filter();
     }
 
     pub fn switch_tab(&mut self, next_tab: DetailTab) {
@@ -849,6 +972,7 @@ impl AppState {
             DetailTab::Repos => self.recompute_repos_filter(),
             DetailTab::Sessions => self.recompute_sessions_filter(),
             DetailTab::Tasks => self.recompute_tasks_filter(),
+            DetailTab::Features => self.recompute_features_filter(),
         }
     }
 
@@ -954,6 +1078,17 @@ impl AppState {
         }
     }
 
+    pub fn recompute_features_filter(&mut self) {
+        let q = &self.tab_queries[DetailTab::Features.index()];
+        let blobs: Vec<String> = self.features.iter().map(FeatureWorkflowEntry::search_blob).collect();
+        self.filtered_features = rank_candidates(q, &blobs, &mut self.matcher);
+        if self.filtered_features.is_empty() {
+            self.feature_selected_pos = 0;
+        } else if self.feature_selected_pos >= self.filtered_features.len() {
+            self.feature_selected_pos = self.filtered_features.len() - 1;
+        }
+    }
+
     pub fn recompute_theme_filter(&mut self) {
         self.filtered_themes = rank_themes(&self.theme_query, &mut self.matcher);
         if self.filtered_themes.is_empty() {
@@ -969,6 +1104,7 @@ impl AppState {
             DetailTab::Repos => self.filtered_repos.len(),
             DetailTab::Sessions => self.filtered_sessions.len(),
             DetailTab::Tasks => self.filtered_tasks.len(),
+            DetailTab::Features => self.filtered_features.len(),
         }
     }
 
@@ -978,6 +1114,7 @@ impl AppState {
             DetailTab::Repos => self.repo_selected_pos,
             DetailTab::Sessions => self.session_selected_pos,
             DetailTab::Tasks => self.task_selected_pos,
+            DetailTab::Features => self.feature_selected_pos,
         }
     }
 
@@ -989,6 +1126,7 @@ impl AppState {
             DetailTab::Repos => self.repo_selected_pos = clamped,
             DetailTab::Sessions => self.session_selected_pos = clamped,
             DetailTab::Tasks => self.task_selected_pos = clamped,
+            DetailTab::Features => self.feature_selected_pos = clamped,
         }
     }
 
@@ -1001,6 +1139,21 @@ impl AppState {
         for (pos, m) in self.filtered_pillars.iter().enumerate() {
             if self.pillars[m.index].name.eq_ignore_ascii_case(normalized) {
                 self.pillar_selected_pos = pos;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn selected_feature(&self) -> Option<&FeatureWorkflowEntry> {
+        let matched = self.filtered_features.get(self.feature_selected_pos)?;
+        self.features.get(matched.index)
+    }
+
+    pub fn select_feature_by_slug(&mut self, slug: &str) -> bool {
+        for (pos, matched) in self.filtered_features.iter().enumerate() {
+            if self.features.get(matched.index).is_some_and(|f| f.slug == slug) {
+                self.feature_selected_pos = pos;
                 return true;
             }
         }
@@ -1141,6 +1294,7 @@ impl AppState {
         let mut cleanliness_badge = "CLEAN".to_string();
         let mut dirty_count = 0usize;
         let mut live_session_count = 0usize;
+        let mut slice: Option<String> = None;
 
         if self.active_tab == DetailTab::Repos {
             if let Some(node) = self.selected_repo_node().cloned() {
@@ -1178,6 +1332,38 @@ impl AppState {
                             live_session_count = ws.live_sessions;
                         }
                     }
+                }
+            }
+        } else if self.active_tab == DetailTab::Features {
+            if let Some(feature) = self.selected_feature() {
+                repo_path = feature.repo_path.clone();
+                repo_name = feature.repo_name.clone();
+                slice = Some(feature.slug.clone());
+                let meta = feature
+                    .pillars
+                    .iter()
+                    .find(|p| p.slice_exists)
+                    .or_else(|| feature.pillars.first());
+                if let Some(meta) = meta {
+                    pillar = Some(meta.name.clone());
+                    set_name = None;
+                    branch = if meta.branch.is_empty() {
+                        format!("slice/{}/{}", meta.name, feature.slug)
+                    } else {
+                        meta.branch.clone()
+                    };
+                    worktree_path = if meta.slice_path.is_empty() {
+                        repo_path.clone()
+                    } else {
+                        PathBuf::from(&meta.slice_path)
+                    };
+                    seam = meta.name.clone();
+                    dirty_count = meta.dirty_count;
+                    cleanliness_badge = if meta.dirty_count == 0 {
+                        "CLEAN".to_string()
+                    } else {
+                        "DIRTY".to_string()
+                    };
                 }
             }
         } else if let Some(ref sess) = preselect_session {
@@ -1301,6 +1487,7 @@ impl AppState {
             repo_path,
             repo_name,
             pillar,
+            slice,
             set_name,
             workspace_id,
             branch,
@@ -1357,6 +1544,7 @@ impl AppState {
         let first_load =
             self.repositories.len() == 1 && self.repositories[0].id == "local:default";
         let prev_pillar_name = self.selected_pillar().map(|p| p.name.clone());
+        let prev_feature_slug = self.selected_feature().map(|f| f.slug.clone());
 
         if !snapshot.repositories.is_empty() {
             self.repositories = snapshot.repositories;
@@ -1364,6 +1552,7 @@ impl AppState {
         if !snapshot.pillars.is_empty() {
             self.pillars = snapshot.pillars;
         }
+        self.features = snapshot.features;
         if !snapshot.providers.is_empty() {
             self.providers = snapshot.providers;
         }
@@ -1394,6 +1583,9 @@ impl AppState {
             }
         } else if let Some(prev) = prev_pillar_name {
             self.select_pillar_by_name(&prev);
+        }
+        if let Some(slug) = prev_feature_slug {
+            self.select_feature_by_slug(&slug);
         }
     }
 }
@@ -1469,6 +1661,10 @@ pub fn default_hydrogen_pillars(
                 "supply-chain/**",
                 ".github/**",
                 "docs/pillars/platform.md",
+                "scripts/release/**",
+                "scripts/dev/**",
+                "desktop/**",
+                "start.sh",
             ],
             None,
             None,
@@ -1515,6 +1711,9 @@ pub fn default_hydrogen_pillars(
                 "bins/market-history-dynamic/**",
                 "crates/research/src/model_projects/**",
                 "docs/pillars/ml.md",
+                "scripts/ml/**",
+                "scripts/research/*ml*",
+                "scripts/research/*ml*/**",
             ],
             None,
             Some("~/Developer/ml-envs/ml-lab"),
@@ -1530,14 +1729,24 @@ pub fn default_hydrogen_pillars(
                 "trading-baselines",
                 "spark-worker",
                 "conditions-recorder",
+                "trading-spark-contract",
+                "trading-spark-link",
             ],
-            &["trading-spark", "trading-baselines"],
+            &[
+                "trading-spark",
+                "trading-baselines",
+                "trading-spark-contract",
+                "trading-spark-link",
+            ],
             &[
                 "crates/spark/**",
                 "crates/baselines/**",
                 "bins/spark-worker/**",
                 "bins/conditions-recorder/**",
                 "docs/pillars/spark.md",
+                "crates/spark-contract/**",
+                "crates/spark-link/**",
+                "deploy/spark/**",
             ],
             None,
             Some("~/Developer/ml-envs/llm-lab"),

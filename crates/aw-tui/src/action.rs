@@ -15,6 +15,7 @@ pub enum InputMode {
     Composer,
     ThemePicker,
     Help,
+    FeatureModal,
 }
 
 impl InputMode {
@@ -27,6 +28,7 @@ impl InputMode {
             Self::Composer => "COMPOSER",
             Self::ThemePicker => "THEME",
             Self::Help => "HELP",
+            Self::FeatureModal => "FEATURE",
         }
     }
 }
@@ -37,14 +39,16 @@ pub enum DetailTab {
     Repos,
     Sessions,
     Tasks,
+    Features,
 }
 
 impl DetailTab {
-    pub const ALL: [DetailTab; 4] = [
+    pub const ALL: [DetailTab; 5] = [
         Self::Pillars,
         Self::Repos,
         Self::Sessions,
         Self::Tasks,
+        Self::Features,
     ];
 
     pub const fn index(self) -> usize {
@@ -53,6 +57,7 @@ impl DetailTab {
             Self::Repos => 1,
             Self::Sessions => 2,
             Self::Tasks => 3,
+            Self::Features => 4,
         }
     }
 
@@ -62,6 +67,7 @@ impl DetailTab {
             Self::Repos => "[2] Repos",
             Self::Sessions => "[3] Sessions",
             Self::Tasks => "[4] Tasks",
+            Self::Features => "[5] Features",
         }
     }
 
@@ -70,16 +76,18 @@ impl DetailTab {
             Self::Pillars => Self::Repos,
             Self::Repos => Self::Sessions,
             Self::Sessions => Self::Tasks,
-            Self::Tasks => Self::Pillars,
+            Self::Tasks => Self::Features,
+            Self::Features => Self::Pillars,
         }
     }
 
     pub const fn prev(self) -> Self {
         match self {
-            Self::Pillars => Self::Tasks,
+            Self::Pillars => Self::Features,
             Self::Repos => Self::Pillars,
             Self::Sessions => Self::Repos,
             Self::Tasks => Self::Sessions,
+            Self::Features => Self::Tasks,
         }
     }
 }
@@ -128,6 +136,8 @@ impl LaunchModeOption {
 pub struct WorkspaceLaunchSpec {
     pub repo_path: PathBuf,
     pub pillar: Option<String>,
+    #[serde(default)]
+    pub slice: Option<String>,
     pub set_name: Option<String>,
     pub attach_live_only: bool,
     pub mode: String,
@@ -148,6 +158,12 @@ impl WorkspaceLaunchSpec {
         if let Some(ref p) = self.pillar {
             args.push("--pillar".to_string());
             args.push(p.clone());
+            if let Some(ref slug) = self.slice {
+                if !slug.is_empty() {
+                    args.push("--slice".to_string());
+                    args.push(slug.clone());
+                }
+            }
         } else if let Some(ref s) = self.set_name {
             args.push(s.clone());
         }
@@ -328,6 +344,17 @@ pub enum Action {
     // Verifier
     RunPillarCheck,
     RunPillarVerify,
+    OpenFeatureModal {
+        global: bool,
+    },
+    FeatureInputChar(char),
+    FeatureBackspace,
+    FeatureFocusNext,
+    FeatureFocusPrev,
+    FeatureTogglePillar,
+    FeatureSubmit,
+    FeatureCommandCompleted(Result<String, String>),
+    RunFeatureLand,
     VerifierLineReceived {
         run_id: u64,
         line: String,
@@ -389,6 +416,20 @@ pub enum Effect {
     KillTmuxSession {
         tmux_session: String,
         session_id: String,
+    },
+    StartFeature {
+        repo_path: PathBuf,
+        slug: String,
+        pillars: Vec<String>,
+        objective: String,
+    },
+    RunFeatureVerify {
+        repo_path: PathBuf,
+        slug: String,
+    },
+    RunFeatureLand {
+        repo_path: PathBuf,
+        slug: String,
     },
     Quit,
 }

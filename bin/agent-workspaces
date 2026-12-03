@@ -25,6 +25,10 @@ case "$cmd" in
   telemetry)
     exec python3 "$(dirname "$catalog_script")/telemetry.py" "$@"
     ;;
+  feature)
+    export AW_DATA_HOME AW_CONFIG_HOME
+    exec python3 "$(dirname "$catalog_script")/feature_workflow.py" "$@"
+    ;;
   benchmark)
     exec python3 "$(dirname "${AW_LIB:-$(dirname "$(realpath "$0")")/../lib/core.sh}")/benchmark.py" "$@"
     ;;

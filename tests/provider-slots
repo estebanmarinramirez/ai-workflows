@@ -15,6 +15,8 @@ with tempfile.TemporaryDirectory() as tmp:
     status.write_text(json.dumps({'state':'blocked','summary':'fixture','updated_at':'2026-01-01T00:00:00Z','blockers':['fixture'],'evidence':[],'commits':[]}))
     (task/'state.json').write_text(json.dumps({'id':'t','workspace_id':'w:set','stage':'execute','status':'blocked','lead':'codex-2','gates':{},'transitions':[],
         'roles':{'codex-2':{'state':'blocked','provider':'codex','status_json':str(status),'worktree':str(workspace/'codex-2')}}}))
+    (task/'instructions').mkdir()
+    (task/'instructions'/'AGENTS.md').write_text('codex guide\n')
     tmux=binaries/'tmux';tmux.write_text('''#!/usr/bin/env python3
 import json,os,sys
 with open(os.environ['SLOT_LOG'],'a') as f:f.write(json.dumps(sys.argv[1:])+'\\n')

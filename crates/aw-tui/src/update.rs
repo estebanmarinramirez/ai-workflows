@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use crate::action::{
     Action, DetailTab, Effect, InputMode, LaunchModeOption, VerifierStage, WorkspaceLaunchSpec,
 };
@@ -63,6 +65,9 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
                 InputMode::LaunchModal => {
                     step_launch_field(state, -1);
                 }
+                InputMode::FeatureModal => {
+                    step_feature_focus(state, -1);
+                }
                 InputMode::Composer | InputMode::ConfirmKillSession => {}
             }
             Vec::new()
@@ -86,6 +91,9 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
                 }
                 InputMode::LaunchModal => {
                     step_launch_field(state, 1);
+                }
+                InputMode::FeatureModal => {
+                    step_feature_focus(state, 1);
                 }
                 InputMode::Composer | InputMode::ConfirmKillSession => {}
             }
@@ -216,6 +224,10 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
                 }
                 InputMode::Help => {
                     state.mode = state.previous_non_help_mode;
+                }
+                InputMode::FeatureModal => {
+                    state.mode = InputMode::Normal;
+                    state.status_banner = "Cancelled feature jumpstart.".to_string();
                 }
                 InputMode::Normal => {}
             }
@@ -659,7 +671,52 @@ pub fn update(state: &mut AppState, action: Action) -> Vec<Effect> {
             }
         }
         Action::RunPillarCheck => start_verifier_run(state, VerifierStage::Execute),
-        Action::RunPillarVerify => start_verifier_run(state, VerifierStage::Verify),
+        Action::RunPillarVerify => {
+            if state.active_tab == DetailTab::Features {
+                start_feature_verify(state)
+            } else {
+                start_verifier_run(state, VerifierStage::Verify)
+            }
+        }
+        Action::OpenFeatureModal { global } => open_feature_modal(state, global),
+        Action::FeatureInputChar(ch) => {
+            apply_feature_char(state, ch);
+            Vec::new()
+        }
+        Action::FeatureBackspace => {
+            apply_feature_backspace(state);
+            Vec::new()
+        }
+        Action::FeatureFocusNext => {
+            step_feature_focus(state, 1);
+            Vec::new()
+        }
+        Action::FeatureFocusPrev => {
+            step_feature_focus(state, -1);
+            Vec::new()
+        }
+        Action::FeatureTogglePillar => {
+            toggle_feature_pillar(state);
+            Vec::new()
+        }
+        Action::FeatureSubmit => submit_feature(state),
+        Action::FeatureCommandCompleted(result) => match result {
+            Ok(msg) => {
+                state.status_banner = sanitize_no_emoji(&msg);
+                vec![Effect::LoadSnapshot {
+                    explicit_repo: state.explicit_repo.clone(),
+                    explicit_pillar: state.explicit_pillar.clone(),
+                }]
+            }
+            Err(err) => {
+                state.status_banner = format!("Feature command failed: {}", sanitize_no_emoji(&err));
+                vec![Effect::LoadSnapshot {
+                    explicit_repo: state.explicit_repo.clone(),
+                    explicit_pillar: state.explicit_pillar.clone(),
+                }]
+            }
+        },
+        Action::RunFeatureLand => start_feature_land(state),
         Action::VerifierLineReceived { run_id, line } => {
             if state.verifier.active_run_id == Some(run_id) {
                 state.verifier.log_lines.push(sanitize_no_emoji(&line));
@@ -767,6 +824,9 @@ fn open_launch_configurator(state: &mut AppState, detached: bool) -> Vec<Effect>
 }
 
 fn build_quick_attach_spec_if_live(state: &AppState) -> Option<WorkspaceLaunchSpec> {
+    if state.active_tab == DetailTab::Features {
+        return None;
+    }
     if state.active_tab == DetailTab::Repos {
         let node = state.selected_repo_node()?;
         match node.kind {
@@ -780,6 +840,7 @@ fn build_quick_attach_spec_if_live(state: &AppState) -> Option<WorkspaceLaunchSp
                 return Some(WorkspaceLaunchSpec {
                     repo_path: ws.repo_path.clone(),
                     pillar: ws.pillar.clone(),
+                    slice: None,
                     set_name: ws.pillar.is_none().then(|| ws.set_name.clone()),
                     attach_live_only: true,
                     mode: "solo".to_string(),
@@ -803,6 +864,7 @@ fn build_quick_attach_spec_if_live(state: &AppState) -> Option<WorkspaceLaunchSp
                 return Some(WorkspaceLaunchSpec {
                     repo_path: repo.local_path.clone(),
                     pillar: None,
+                    slice: None,
                     set_name: Some("default".to_string()),
                     attach_live_only: true,
                     mode: "solo".to_string(),
@@ -829,6 +891,7 @@ fn build_quick_attach_spec_if_live(state: &AppState) -> Option<WorkspaceLaunchSp
     Some(WorkspaceLaunchSpec {
         repo_path: pillar.repo_path.clone(),
         pillar: Some(pillar.name.clone()),
+        slice: None,
         set_name: None,
         attach_live_only: true,
         mode: "solo".to_string(),
@@ -875,6 +938,7 @@ fn launch_or_attach_session_record(state: &mut AppState, sess: &SessionRecord) -
         let spec = WorkspaceLaunchSpec {
             repo_path,
             pillar,
+            slice: None,
             set_name,
             attach_live_only: true,
             mode: "solo".to_string(),
@@ -895,6 +959,7 @@ fn launch_or_attach_session_record(state: &mut AppState, sess: &SessionRecord) -
     let spec = WorkspaceLaunchSpec {
         repo_path,
         pillar,
+        slice: None,
         set_name,
         attach_live_only: false,
         mode: "solo".to_string(),
@@ -1113,4 +1178,248 @@ fn start_verifier_run(state: &mut AppState, stage: VerifierStage) -> Vec<Effect>
         verifier_script: state.verifier_script.clone(),
         repo_config: state.repo_config_path.clone(),
     }]
+}
+
+fn feature_slug_error(slug: &str) -> Option<String> {
+    let shape_ok = (2..=48).contains(&slug.len())
+        && slug.chars().enumerate().all(|(idx, ch)| {
+            if idx == 0 {
+                ch.is_ascii_lowercase() || ch.is_ascii_digit()
+            } else {
+                ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'
+            }
+        });
+    if !shape_ok {
+        return Some(format!(
+            "invalid slug '{slug}'; expected ^[a-z0-9][a-z0-9-]{{1,47}}$"
+        ));
+    }
+    if slug.ends_with("-retry") || slug.ends_with("-repair") || slug.ends_with("-v2") {
+        return Some(format!(
+            "rejected slug '{slug}'; anti-sprawl rule forbids suffixes -retry, -repair, and -v2"
+        ));
+    }
+    None
+}
+
+fn open_feature_modal(state: &mut AppState, global: bool) -> Vec<Effect> {
+    if !matches!(state.mode, InputMode::Normal | InputMode::Filter) {
+        return Vec::new();
+    }
+    if !global && !matches!(state.active_tab, DetailTab::Pillars | DetailTab::Features) {
+        state.status_banner =
+            "Jumpstart Feature is available from Pillars, Features, or N.".to_string();
+        return Vec::new();
+    }
+    let repo = state.selected_repo().cloned();
+    let repo_path = repo
+        .as_ref()
+        .map(|item| item.local_path.clone())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let mut available: Vec<String> = state
+        .pillars
+        .iter()
+        .filter(|pillar| repo.as_ref().map(|item| pillar.repo_id == item.id).unwrap_or(true))
+        .map(|pillar| pillar.name.clone())
+        .collect();
+    if available.is_empty() {
+        available = crate::state::HYDROGEN_PILLAR_NAMES
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+    }
+    let mut unique = Vec::new();
+    for name in available {
+        if !unique.iter().any(|existing: &String| existing == &name) {
+            unique.push(name);
+        }
+    }
+    let mut selected = vec![false; unique.len()];
+    if state.active_tab == DetailTab::Pillars {
+        if let Some(pillar) = state.selected_pillar() {
+            if let Some(idx) = unique.iter().position(|name| name == &pillar.name) {
+                selected[idx] = true;
+            }
+        }
+    }
+    let mut modal = crate::state::FeatureModalState {
+        repo_path,
+        slug: String::new(),
+        objective: String::new(),
+        available: unique,
+        selected,
+        pillar_cursor: 0,
+        pillar_csv: String::new(),
+        focus: 0,
+        error: String::new(),
+    };
+    modal.pillar_cursor = modal
+        .selected
+        .iter()
+        .position(|on| *on)
+        .unwrap_or(0);
+    modal.rewrite_csv();
+    state.feature_modal = modal;
+    state.mode = InputMode::FeatureModal;
+    state.status_banner =
+        "Jumpstart Feature: type slug and objective, Space toggles pillars, Enter starts."
+            .to_string();
+    Vec::new()
+}
+
+fn step_feature_focus(state: &mut AppState, delta: isize) {
+    if state.mode != InputMode::FeatureModal {
+        return;
+    }
+    let modal = &mut state.feature_modal;
+    if modal.focus == 2 && !modal.available.is_empty() {
+        if delta < 0 {
+            if modal.pillar_cursor > 0 {
+                modal.pillar_cursor -= 1;
+                return;
+            }
+            modal.focus = 1;
+            return;
+        }
+        if modal.pillar_cursor + 1 < modal.available.len() {
+            modal.pillar_cursor += 1;
+            return;
+        }
+        return;
+    }
+    if delta < 0 {
+        modal.focus = modal.focus.saturating_sub(1);
+    } else if modal.focus < 2 {
+        modal.focus += 1;
+    } else {
+        modal.focus = 0;
+    }
+}
+
+fn toggle_feature_pillar(state: &mut AppState) {
+    if state.mode != InputMode::FeatureModal || state.feature_modal.available.is_empty() {
+        return;
+    }
+    let modal = &mut state.feature_modal;
+    let idx = modal.pillar_cursor.min(modal.available.len() - 1);
+    if idx < modal.selected.len() {
+        modal.selected[idx] = !modal.selected[idx];
+    }
+    modal.focus = 2;
+    modal.rewrite_csv();
+}
+
+fn apply_feature_char(state: &mut AppState, ch: char) {
+    if state.mode != InputMode::FeatureModal || crate::sessions::is_emoji_char(ch) || ch.is_control() {
+        return;
+    }
+    if state.feature_modal.focus == 2 && ch == ' ' {
+        toggle_feature_pillar(state);
+        return;
+    }
+    let modal = &mut state.feature_modal;
+    modal.error.clear();
+    match modal.focus {
+        0 => {
+            if (ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-') && modal.slug.len() < 48 {
+                modal.slug.push(ch);
+            }
+        }
+        1 => modal.objective.push(ch),
+        _ => {
+            if ch == ',' || ch.is_ascii_alphanumeric() || ch == '-' {
+                modal.pillar_csv.push(ch);
+                modal.apply_csv();
+                modal.focus = 2;
+            }
+        }
+    }
+}
+
+fn apply_feature_backspace(state: &mut AppState) {
+    if state.mode != InputMode::FeatureModal {
+        return;
+    }
+    let modal = &mut state.feature_modal;
+    match modal.focus {
+        0 => {
+            modal.slug.pop();
+        }
+        1 => {
+            modal.objective.pop();
+        }
+        _ => {
+            modal.pillar_csv.pop();
+            modal.apply_csv();
+        }
+    }
+}
+
+fn submit_feature(state: &mut AppState) -> Vec<Effect> {
+    if state.mode != InputMode::FeatureModal {
+        return Vec::new();
+    }
+    let slug = state.feature_modal.slug.trim().to_string();
+    let objective = state.feature_modal.objective.trim().to_string();
+    let pillars = state.feature_modal.selected_pillars();
+    if let Some(err) = feature_slug_error(&slug) {
+        state.feature_modal.error = err.clone();
+        state.status_banner = err;
+        return Vec::new();
+    }
+    if pillars.is_empty() {
+        let err = "select at least one pillar".to_string();
+        state.feature_modal.error = err.clone();
+        state.status_banner = err;
+        return Vec::new();
+    }
+    if objective.is_empty() {
+        let err = "objective is required".to_string();
+        state.feature_modal.error = err.clone();
+        state.status_banner = err;
+        return Vec::new();
+    }
+    let repo_path = state.feature_modal.repo_path.clone();
+    state.mode = InputMode::Normal;
+    state.switch_tab(DetailTab::Features);
+    state.status_banner = format!("Starting feature {slug}...");
+    vec![Effect::StartFeature {
+        repo_path,
+        slug,
+        pillars,
+        objective,
+    }]
+}
+
+fn start_feature_verify(state: &mut AppState) -> Vec<Effect> {
+    let Some(feature) = state.selected_feature() else {
+        state.status_banner = "No feature selected.".to_string();
+        return Vec::new();
+    };
+    let repo_path = feature.repo_path.clone();
+    let slug = feature.slug.clone();
+    state.status_banner = format!("Verifying feature {slug}...");
+    vec![Effect::RunFeatureVerify { repo_path, slug }]
+}
+
+fn start_feature_land(state: &mut AppState) -> Vec<Effect> {
+    if state.active_tab != DetailTab::Features {
+        state.status_banner = "Land is available on [5] Features.".to_string();
+        return Vec::new();
+    }
+    let Some(feature) = state.selected_feature() else {
+        state.status_banner = "No feature selected.".to_string();
+        return Vec::new();
+    };
+    if feature.status != "verified" {
+        state.status_banner = format!(
+            "Land requires verified status (current: {}).",
+            feature.status
+        );
+        return Vec::new();
+    }
+    let repo_path = feature.repo_path.clone();
+    let slug = feature.slug.clone();
+    state.status_banner = format!("Landing feature {slug}...");
+    vec![Effect::RunFeatureLand { repo_path, slug }]
 }

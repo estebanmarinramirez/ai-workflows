@@ -878,6 +878,7 @@ fn responsive_reflow_140x42_90x28_60x18_and_resize_torture_zero_panics_zero_emoj
         InputMode::Composer,
         InputMode::ThemePicker,
         InputMode::Help,
+        InputMode::FeatureModal,
     ];
 
     let mut state = AppState::new(
