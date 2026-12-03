@@ -434,11 +434,14 @@ def cmd_verify(args: argparse.Namespace) -> dict[str, Any]:
             planned.extend(_npm_argv(item["changed_files"], cwd))
             for argv in planned:
                 result = _run_cmd(argv, cwd, env)
-                if result["exit_code"] != 0 and len(argv) == 2 and argv[0] == "cargo" and "no such command:" in result["stderr_tail"]:
+                if result["exit_code"] != 0 and len(argv) == 2 and argv[0] == "cargo" and (
+                    "no such command:" in result["stderr_tail"] or "known profiles:" in result["stderr_tail"]
+                ):
                     is_check = argv[1] == str(item.get("check_alias"))
                     crates = list(item.get("check_crates" if is_check else "test_crates") or [])
                     if crates:
-                        fb = ["cargo", "check" if is_check else "test", *[part for c in crates for part in ("-p", str(c))]]
+                        prof = "agent-check" if is_check else "ci-test"
+                        fb = ["cargo", "check" if is_check else "test", "--profile", prof, *[part for c in crates for part in ("-p", str(c))]]
                         result = _run_cmd(fb, cwd, env)
                 ran.append(result)
                 commands_ok = commands_ok and result["exit_code"] == 0
