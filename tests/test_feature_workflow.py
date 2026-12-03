@@ -219,13 +219,27 @@ class FeatureWorkflowTest(unittest.TestCase):
 
         platform_head = self.commit_in_slice(slug, "platform", "crates/platform/src/lib.rs", "pub fn platform() -> u32 { 2 }\n")
         execution_head = self.commit_in_slice(slug, "execution", "crates/gateway/src/lib.rs", "pub fn gateway() -> u32 { 2 }\n")
-        verified = self.run_aw(
+        skipped = self.run_aw(
             "feature",
             "verify",
             slug,
             "--repo",
             str(self.repo),
             "--skip-commands",
+            "--json",
+        )
+        self.assertEqual(skipped.returncode, 0, skipped.stderr)
+        skipped_doc = json.loads(skipped.stdout)
+        self.assertEqual(skipped_doc["status"], "active")
+        premature_land = self.run_aw("feature", "land", slug, "--repo", str(self.repo), "--json")
+        self.assertNotEqual(premature_land.returncode, 0)
+
+        verified = self.run_aw(
+            "feature",
+            "verify",
+            slug,
+            "--repo",
+            str(self.repo),
             "--json",
         )
         self.assertEqual(verified.returncode, 0, verified.stderr)

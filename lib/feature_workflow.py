@@ -279,6 +279,8 @@ def cmd_start(args: argparse.Namespace) -> dict[str, Any]:
                 "allowed_paths": allowed, "base_commit": base,
                 "check_alias": seam.get("check_alias") or f"check-{pillar}",
                 "test_alias": seam.get("test_alias") or f"test-{pillar}",
+                "check_crates": list(seam.get("check_crates") or []),
+                "test_crates": list(seam.get("test_crates") or []),
             }
             _write_brief(brief, {"slug": args.slug, "pillar": pillar, "target_dir": target, "objective": args.objective, **meta})
             pillar_docs[pillar] = meta
@@ -432,6 +434,12 @@ def cmd_verify(args: argparse.Namespace) -> dict[str, Any]:
             planned.extend(_npm_argv(item["changed_files"], cwd))
             for argv in planned:
                 result = _run_cmd(argv, cwd, env)
+                if result["exit_code"] != 0 and len(argv) == 2 and argv[0] == "cargo" and "no such command:" in result["stderr_tail"]:
+                    is_check = argv[1] == str(item.get("check_alias"))
+                    crates = list(item.get("check_crates" if is_check else "test_crates") or [])
+                    if crates:
+                        fb = ["cargo", "check" if is_check else "test", *[part for c in crates for part in ("-p", str(c))]]
+                        result = _run_cmd(fb, cwd, env)
                 ran.append(result)
                 commands_ok = commands_ok and result["exit_code"] == 0
                 if not commands_ok:
@@ -444,7 +452,13 @@ def cmd_verify(args: argparse.Namespace) -> dict[str, Any]:
             commands_ok = bool(union_result.get("passed"))
     elif stage == "verify":
         union_result = {"passed": not problems, "skipped_commands": True, "commands": []}
-    verified = stage == "verify" and not problems and commands_ok and bool(union_result and union_result.get("passed"))
+    verified = (
+        stage == "verify"
+        and not args.skip_commands
+        and not problems
+        and commands_ok
+        and bool(union_result and union_result.get("passed"))
+    )
     verification = {
         "passed": verified, "stage": stage, "skipped_commands": bool(args.skip_commands),
         "slice_heads": {item["pillar"]: item["head_commit"] for item in rows},
@@ -458,7 +472,7 @@ def cmd_verify(args: argparse.Namespace) -> dict[str, Any]:
             current["status"] = "active"
         stored = dict(current)
     payload = _enrich(stored)
-    payload["ok"] = verified if stage == "verify" else (not problems and commands_ok)
+    payload["ok"] = verified if (stage == "verify" and not args.skip_commands) else (not problems and commands_ok)
     payload["union_verification"] = verification
     if not payload["ok"]:
         payload["error"] = _record_failure("verification commands failed", report) if problems else "verification commands failed"
@@ -544,15 +558,16 @@ def _sync_pillars(repo: Path, doc: dict[str, Any], heads: dict[str, Any], landed
 
 
 def _push(repo: Path, ref: str, src: str | None = None) -> None:
-    spec = f"{src}:{ref}" if src else f"{ref}:{ref}"
+    dst = ref if ref.startswith("refs/") else f"refs/heads/{ref}"
+    spec = f"{src}:{dst}" if src else f"{dst}:{dst}"
     _git(repo, ["push", "origin", spec], check=True)
 
 
 def cmd_land(args: argparse.Namespace) -> dict[str, Any]:
     state_path, doc = _open_feature(args.slug, args.repo)
     union = doc.get("union_verification") or {}
-    if doc.get("status") != "verified" or not union.get("passed"):
-        raise FeatureError("land requires status verified and union_verification.passed")
+    if doc.get("status") != "verified" or not union.get("passed") or union.get("skipped_commands"):
+        raise FeatureError("land requires full verify (status verified, union_verification.passed, commands not skipped)")
     rows = _live_rows(doc)
     heads = union.get("slice_heads") or {}
     if any(item["dirty_count"] or item["head_commit"] != heads.get(item["pillar"]) for item in rows):
