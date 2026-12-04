@@ -11,7 +11,7 @@
   "fresh": [
     "grok",
     "--model",
-    "grok-4.6",
+    "grok-4.7",
     "--reasoning-effort",
     "high"
   ],
@@ -20,7 +20,7 @@
     "--resume",
     "{session_id}",
     "--model",
-    "grok-4.6",
+    "grok-4.7",
     "--reasoning-effort",
     "high"
   ],
@@ -28,7 +28,7 @@
     "grok",
     "--continue",
     "--model",
-    "grok-4.6",
+    "grok-4.7",
     "--reasoning-effort",
     "high"
   ],
@@ -91,6 +91,6 @@
       ]
     }
   ],
-  "catalog_reviewed_at": "2026-09-30",
+  "catalog_reviewed_at": "2026-12-04",
   "repository": "https://github.com/xai-org/grok-build"
 }

@@ -511,13 +511,14 @@ class AcpTests(unittest.TestCase):
             'agentInfo': {'name': 'freehand', 'title': 'Freehand (Bitter Lesson)', 'version': '1.12.0'},
             'agentCapabilities': {
                 'loadSession': True,
-                'sessionCapabilities': {'resume': {}, 'close': {}},
+                'sessionCapabilities': {'resume': {}, 'fork': {}, 'close': {}},
             },
         })
         missing = 'fh-0123456789abcdef'
         for method, params in (
             ('session/resume', {'sessionId': missing}),
             ('session/load', {'sessionId': missing}),
+            ('session/fork', {'sessionId': missing, 'cwd': str(self.work)}),
             ('session/set_config_option', {'sessionId': missing, 'configId': 'mode', 'value': 'no-shell'}),
             ('session/prompt', {'sessionId': missing, 'prompt': [{'type': 'text', 'text': 'hi'}]}),
             ('session/close', {'sessionId': missing}),
@@ -926,6 +927,68 @@ class AcpTests(unittest.TestCase):
         self.assertTrue(os.access(ROOT / 'bin' / 'freehand-acp', os.X_OK))
         for name in ('packaging/install', 'packaging/install-macos'):
             self.assertIn('freehand-acp', (ROOT / name).read_text(encoding='utf-8'))
+
+    def test_session_fork_clones_messages_and_meta_into_isolated_target_cwd(self) -> None:
+        script = [
+            chat_text('parent turn 1 reply', prompt_tokens=30, output_tokens=6),
+            chat_text('forked child reply', prompt_tokens=45, output_tokens=9),
+        ]
+        server, thread = start_server(script)
+        self.addCleanup(lambda: stop_server(server, thread))
+        env = self.base_env()
+        env['XAI_API_KEY'] = 'test-xai-key'
+        self.point_at(env, server)
+
+        fork_work = self.base / 'fork-work'
+        fork_work.mkdir()
+
+        client = self.open_client(['--cwd', str(self.work)], env)
+        init, _extra = client.call('initialize', {'protocolVersion': 1})
+        self.assertIn('fork', init['result']['agentCapabilities']['sessionCapabilities'])
+
+        created, _extra = client.call('session/new', {'cwd': str(self.work)})
+        parent_id = created['result']['sessionId']
+        turn1, _extra = client.call('session/prompt', {
+            'sessionId': parent_id,
+            'prompt': [{'type': 'text', 'text': 'seed parent context'}],
+        })
+        self.assertEqual(turn1['result']['stopReason'], 'end_turn')
+
+        parent_transcript_before = json.loads(
+            (self.session_dir(parent_id) / 'transcript.json').read_text(encoding='utf-8')
+        )
+
+        forked, _extra = client.call('session/fork', {
+            'sessionId': parent_id,
+            'cwd': str(fork_work),
+        })
+        child_id = forked['result']['sessionId']
+        self.assertNotEqual(child_id, parent_id)
+        self.assertEqual(forked['result']['configOptions'], config_options('workspace-write', 'grok-4.7', 'xhigh'))
+
+        child_meta = json.loads((self.session_dir(child_id) / 'meta.json').read_text(encoding='utf-8'))
+        child_transcript = json.loads((self.session_dir(child_id) / 'transcript.json').read_text(encoding='utf-8'))
+        self.assertEqual(child_meta['session_id'], child_id)
+        self.assertEqual(child_meta['forked_from'], parent_id)
+        self.assertEqual(child_meta['cwd'], str(fork_work.resolve()))
+        self.assertEqual(child_transcript, parent_transcript_before)
+
+        turn2, _extra = client.call('session/prompt', {
+            'sessionId': child_id,
+            'prompt': [{'type': 'text', 'text': 'advance child only'}],
+        })
+        self.assertEqual(turn2['result']['stopReason'], 'end_turn')
+
+        # Mutating the child session must never mutate the parent session's transcript.
+        parent_transcript_after = json.loads(
+            (self.session_dir(parent_id) / 'transcript.json').read_text(encoding='utf-8')
+        )
+        child_transcript_after = json.loads(
+            (self.session_dir(child_id) / 'transcript.json').read_text(encoding='utf-8')
+        )
+        self.assertEqual(parent_transcript_after, parent_transcript_before)
+        self.assertGreater(len(child_transcript_after), len(parent_transcript_after))
+        client.assert_compact()
 
 
 if __name__ == '__main__':

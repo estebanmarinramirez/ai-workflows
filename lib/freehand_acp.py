@@ -204,38 +204,55 @@ class Server:
 
     def _dispatch(self, req_id: Any, method: str, params: dict) -> None:
         if method.startswith("session/") and not self.initialized:
-            self.reply_error(req_id, -32600, "Invalid Request")
-            return
-        if method == "initialize":
-            self._initialize(req_id, params)
-        elif method == "session/new":
-            self._session_open(req_id, params, resume=False)
-        elif method == "session/resume":
-            self._session_open(req_id, params, resume=True)
-        elif method == "session/load":
-            self._session_open(req_id, params, resume=True)
-        elif method == "session/set_config_option":
-            self._set_config(req_id, params)
-        elif method == "session/prompt":
-            self._prompt(req_id, params)
-        elif method == "session/cancel":
-            self._cancel(params)
-            self.reply(req_id, {})
-        elif method == "session/close":
-            self._close(req_id, params)
-        else:
-            self.reply_error(req_id, -32601, "Method not found")
+            self.reply_error(req_id, -32600, "Invalid Request"); return
+        if method == "initialize": self._initialize(req_id, params)
+        elif method == "session/new": self._session_open(req_id, params, resume=False)
+        elif method in ("session/resume", "session/load"): self._session_open(req_id, params, resume=True)
+        elif method == "session/fork": self._session_fork(req_id, params)
+        elif method == "session/set_config_option": self._set_config(req_id, params)
+        elif method == "session/prompt": self._prompt(req_id, params)
+        elif method == "session/cancel": self._cancel(params); self.reply(req_id, {})
+        elif method == "session/close": self._close(req_id, params)
+        else: self.reply_error(req_id, -32601, "Method not found")
 
     def _initialize(self, req_id: Any, _params: dict) -> None:
         self.initialized = True
-        self.reply(req_id, {
-            "protocolVersion": 1,
-            "agentInfo": dict(AGENT_INFO),
-            "agentCapabilities": {
-                "loadSession": True,
-                "sessionCapabilities": {"resume": {}, "close": {}},
-            },
-        })
+        self.reply(req_id, {"protocolVersion": 1, "agentInfo": dict(AGENT_INFO),
+                            "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"resume": {}, "fork": {}, "close": {}}}})
+
+    def _session_fork(self, req_id: Any, params: dict) -> None:
+        source_id = _text_id(params.get("sessionId"))
+        try:
+            live = self._live(source_id)
+            if live is not None:
+                with live.state_lock:
+                    if live.active:
+                        raise ValueError("session busy")
+                    src_meta, src_msgs = json.loads(json.dumps(live.meta)), json.loads(json.dumps(live.messages))
+            else:
+                sdir = _session_dir(source_id)
+                mp, tp = (sdir / "meta.json", sdir / "transcript.json") if sdir else (None, None)
+                if not mp or not tp or not mp.is_file() or not tp.is_file() or mp.is_symlink() or tp.is_symlink():
+                    self._unknown(req_id, source_id); return
+                src_meta, src_msgs = json.loads(mp.read_text(encoding="utf-8")), json.loads(tp.read_text(encoding="utf-8"))
+                if not isinstance(src_meta, dict) or not isinstance(src_msgs, list):
+                    self._unknown(req_id, source_id); return
+            cwd, mode = self._resolve_cwd(params, src_meta), self._initial_mode(params, src_meta)
+            model, thought = self._initial_model(src_meta), self._initial_thought(src_meta)
+            backend = str(src_meta.get("backend") or backends.detect_backend(model, None))
+            root = freehand.sessions_root()
+            new_id, now = _mint_id(root), freehand._now()
+            new_dir = (root / new_id).resolve()
+            meta = {**src_meta, "session_id": new_id, "forked_from": source_id, "cwd": str(cwd), "mode": mode,
+                    "model": model, "backend": backend, "thought_level": thought, "created_at": now, "updated_at": now,
+                    "profile": "pillar-writer" if mode == "workspace-write" else "no-shell"}
+            freehand._ensure_private_dir(new_dir); freehand._write_json(new_dir / "meta.json", meta)
+            freehand._write_transcript(new_dir / "transcript.json", src_msgs)
+            forked = _make_session(new_id, cwd, new_dir, mode, model, thought, backend, src_msgs, meta, int(meta.get("turns") or 0))
+            with self._sessions_lock: self.sessions[new_id] = forked
+        except ValueError as exc: self.reply_error(req_id, -32602, str(exc)); return
+        except OSError: LOG.error("session fork failed"); self.reply_error(req_id, -32603, "Internal error"); return
+        self.reply(req_id, {"sessionId": forked.session_id, "configOptions": _config_options(forked)})
 
     def _session_open(self, req_id: Any, params: dict, *, resume: bool) -> None:
         try:
