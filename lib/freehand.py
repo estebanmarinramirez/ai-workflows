@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
@@ -21,6 +22,7 @@ import uuid
 import freehand_backends as backends
 
 MAX_CAPTURE = 524288
+_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 _PROFILES = ("pillar-writer", "pillar-reader", "trusted", "safe", "yolo")
 _LOWER_TIER_NOTE = (
     "[freehand] note: arXiv:2612.02442 shows Freehand excels on frontier high-reasoning models; "
@@ -49,7 +51,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--profile", choices=_PROFILES, default="trusted")
     parser.add_argument("--resume", dest="resume_id")
     parser.add_argument("--continue", dest="continue_latest", action="store_true")
-    parser.add_argument("-p", "--prompt-file", dest="prompt_file")
+    parser.add_argument("-p", dest="p_arg")
+    parser.add_argument("--prompt", dest="inline_prompt")
+    parser.add_argument("--prompt-file", dest="prompt_file")
+    parser.add_argument("--output-format", choices=("text", "json"), default="text")
+    parser.add_argument("--doctor", action="store_true")
     parser.add_argument("--max-turns", type=int, default=200)
     parser.add_argument("--max-cost-usd", type=float)
     parser.add_argument("--default-timeout-s", type=int, default=120)
@@ -59,6 +65,15 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def run(args: argparse.Namespace) -> int:
+    if args.doctor:
+        info = {
+            "ok": True,
+            "default_model": args.model,
+            "sandbox_exec": os.path.isfile("/usr/bin/sandbox-exec"),
+            "sessions_root": str(sessions_root()),
+        }
+        print(json.dumps(info, indent=2) if args.output_format == "json" else f"ok freehand ({info['sessions_root']})")
+        return 0
     if args.resume_id and args.continue_latest:
         raise ValueError("pass --resume or --continue, not both")
     if args.max_turns < 1:
@@ -67,8 +82,9 @@ def run(args: argparse.Namespace) -> int:
         raise ValueError("--max-cost-usd must be >= 0")
     if not 1 <= args.default_timeout_s <= 86400:
         raise ValueError("--default-timeout-s must be between 1 and 86400")
-    if args.prompt_file and args.prompt:
-        raise ValueError("pass a prompt file or a positional prompt, not both")
+    supplied = sum(bool(x) for x in (args.p_arg, args.inline_prompt, args.prompt_file, args.prompt))
+    if supplied > 1:
+        raise ValueError("pass only one prompt source (--prompt, --prompt-file, -p, or positional prompt)")
     backend = backends.detect_backend(args.model, args.backend)
     if backends.is_lower_tier(args.model):
         print(_LOWER_TIER_NOTE, file=sys.stderr)
@@ -76,7 +92,7 @@ def run(args: argparse.Namespace) -> int:
     session_dir, meta, messages = _open_session(args, root, backend)
     transcript = session_dir / "transcript.json"
     system_prompt = backends.render_system_prompt(str(transcript), backend)
-    interactive = args.prompt_file is None and sys.stdin.isatty()
+    interactive = not any((args.p_arg, args.inline_prompt, args.prompt_file, args.prompt)) and sys.stdin.isatty()
     initial = _initial_prompt(args)
     if initial:
         messages = _append_user(messages, backend, system_prompt, initial, fresh=not meta.get("turns"))
@@ -129,7 +145,16 @@ def run(args: argparse.Namespace) -> int:
             messages = list(messages) + [completion.assistant]
             _persist(session_dir, meta, messages, totals, turn)
             text = backends.visible_text(backend, completion.assistant)
-            if text:
+            if args.output_format == "json" and not interactive:
+                print(json.dumps({
+                    "session_id": meta["session_id"],
+                    "model": args.model,
+                    "backend": backend,
+                    "turns": turn,
+                    "result": text,
+                    **totals,
+                }, indent=2))
+            elif text:
                 print(text)
             if not interactive:
                 return 0
@@ -165,6 +190,8 @@ def _open_session(
     else:
         session_id = args.resume_id
     if session_id:
+        if not _SESSION_ID_RE.fullmatch(session_id):
+            raise ValueError(f"invalid session id: {session_id!r}")
         session_dir = root / session_id
         meta_path = session_dir / "meta.json"
         transcript = session_dir / "transcript.json"
@@ -214,6 +241,11 @@ def _append_user(messages: list, backend: str, system_prompt: str, text: str, fr
 def _initial_prompt(args: argparse.Namespace) -> str | None:
     if args.prompt_file:
         return Path(args.prompt_file).expanduser().read_text(encoding="utf-8")
+    if args.inline_prompt:
+        return args.inline_prompt
+    if args.p_arg:
+        candidate = Path(args.p_arg).expanduser()
+        return candidate.read_text(encoding="utf-8") if candidate.is_file() else args.p_arg
     if args.prompt:
         return " ".join(args.prompt)
     if not sys.stdin.isatty():
@@ -585,10 +617,15 @@ def _write_transcript(path: Path, messages: list) -> None:
 
 
 def _write_json(path: Path, payload: object) -> None:
+    if path.is_symlink():
+        raise ValueError(f"refusing to write symlink: {path}")
     _ensure_private_dir(path.parent)
     text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
     temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    if temporary.is_symlink():
+        raise ValueError(f"refusing to write symlink temp file: {temporary}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(temporary, flags, 0o600)
     try:
         os.write(fd, text.encode("utf-8"))
         os.fsync(fd)
