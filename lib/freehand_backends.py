@@ -10,6 +10,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import freehand_auth
+
+VERSION = "1.12.0"
+
 SYSTEM_PROMPT = """\
 You are a coding agent. You run inside a minimal framework: one loop that sends this conversation to you, executes the tools you call, and appends their results. Nothing else is decided for you. How you approach the task, how you use your context, and so on are all yours to manage. We do not restrict how you complete the task; your goal is to complete it as efficiently and accurately as possible, giving it your best effort.
 
@@ -31,6 +35,8 @@ PRICES: dict[str, tuple[float, float, float]] = {
     "grok-4.7": (3.00, 0.75, 15.00),
     "grok-4.6": (2.00, 0.50, 10.00),
 }
+
+_GEMINI_TOOL_NAMES = {"bash", "read_file", "write_file", "list_dir"}
 
 _BASH_PARAMETERS = {
     "type": "object",
@@ -247,25 +253,33 @@ def _validate_gemini(message: dict, index: int, role: str) -> str | None:
     return None
 
 
-def tool_result_messages(backend: str, outputs: list[tuple[str, str]]) -> list[dict]:
+def _output_parts(item: tuple) -> tuple[str, str, str]:
+    call_id = str(item[0])
+    text = str(item[1])
+    name = str(item[2]) if len(item) > 2 and item[2] else "bash"
+    return call_id, text, name
+
+
+def tool_result_messages(backend: str, outputs: list[tuple]) -> list[dict]:
+    rows = [_output_parts(item) for item in outputs]
     if backend in ("openai", "xai"):
         return [
             {"role": "tool", "tool_call_id": call_id, "content": text}
-            for call_id, text in outputs
+            for call_id, text, _name in rows
         ]
     if backend == "anthropic":
         return [{
             "role": "user",
             "content": [
                 {"type": "tool_result", "tool_use_id": call_id, "content": text}
-                for call_id, text in outputs
+                for call_id, text, _name in rows
             ],
         }]
     return [{
         "role": "user",
         "parts": [
-            {"functionResponse": {"name": "bash", "response": {"id": call_id, "output": text}}}
-            for call_id, text in outputs
+            {"functionResponse": {"name": name, "response": {"id": call_id, "output": text}}}
+            for call_id, text, name in rows
         ],
     }]
 
@@ -387,7 +401,7 @@ def _reattach_gemini(messages: list, assistant: dict, tool_messages: list[dict])
             if not (
                 isinstance(part, dict)
                 and isinstance(part.get("functionResponse"), dict)
-                and part["functionResponse"].get("name") == "bash"
+                and part["functionResponse"].get("name") in _GEMINI_TOOL_NAMES
             )
         ]
         if kept:
@@ -430,8 +444,20 @@ def resolve_endpoint(backend: str) -> tuple[str, str]:
     return base.rstrip("/"), _api_key("OPENAI_API_KEY", base)
 
 
+_ENV_BACKEND = {
+    "XAI_API_KEY": "xai",
+    "OPENAI_API_KEY": "openai",
+    "ANTHROPIC_API_KEY": "anthropic",
+    "GEMINI_API_KEY": "gemini",
+}
+
+
 def _api_key(env_name: str, base_url: str) -> str:
     key = os.environ.get(env_name, "").strip()
+    if not key:
+        backend = _ENV_BACKEND.get(env_name, "")
+        if backend:
+            key = freehand_auth.resolve_api_key(backend).strip()
     if key:
         return key
     host = (urllib.parse.urlparse(base_url).hostname or "").lower()
@@ -448,13 +474,14 @@ def complete(
     system_prompt: str,
     reasoning_effort: str | None,
     wire: str = "chat",
+    tools: list | None = None,
 ) -> Completion:
     base_url, api_key = resolve_endpoint(backend)
     if backend == "anthropic":
-        return _complete_anthropic(base_url, api_key, model, messages, system_prompt)
+        return _complete_anthropic(base_url, api_key, model, messages, system_prompt, tools)
     if backend == "gemini":
-        return _complete_gemini(base_url, api_key, model, messages, system_prompt)
-    return _complete_chat(base_url, api_key, model, messages, reasoning_effort, wire)
+        return _complete_gemini(base_url, api_key, model, messages, system_prompt, tools)
+    return _complete_chat(base_url, api_key, model, messages, reasoning_effort, wire, tools)
 
 
 def _post_json(url: str, headers: dict[str, str], payload: dict) -> dict:
@@ -481,13 +508,14 @@ def _complete_chat(
     messages: list,
     reasoning_effort: str | None,
     wire: str,
+    tools: list | None = None,
 ) -> Completion:
     if wire == "responses":
         raise RuntimeError("OpenAI Responses wire is not enabled; use chat completions")
     payload: dict = {
         "model": model,
         "messages": messages,
-        "tools": openai_tools(),
+        "tools": tools if tools is not None else openai_tools(),
         "tool_choice": "auto",
     }
     if reasoning_effort and reasoning_effort != "default":
@@ -523,6 +551,7 @@ def _complete_anthropic(
     model: str,
     messages: list,
     system_prompt: str,
+    tools: list | None = None,
 ) -> Completion:
     outbound = _with_cache_breakpoint(messages)
     payload = {
@@ -534,7 +563,7 @@ def _complete_anthropic(
             "cache_control": {"type": "ephemeral"},
         }],
         "messages": outbound,
-        "tools": anthropic_tools(),
+        "tools": tools if tools is not None else anthropic_tools(),
         "tool_choice": {"type": "auto"},
     }
     suffix = "messages" if base_url.endswith("/v1") else "v1/messages"
@@ -594,12 +623,13 @@ def _complete_gemini(
     model: str,
     messages: list,
     system_prompt: str,
+    tools: list | None = None,
 ) -> Completion:
     quoted = urllib.parse.quote(model, safe="")
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": messages,
-        "tools": gemini_tools(),
+        "tools": tools if tools is not None else gemini_tools(),
     }
     data = _post_json(
         f"{base_url}/models/{quoted}:generateContent",

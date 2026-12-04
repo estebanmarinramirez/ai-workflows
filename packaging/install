@@ -46,7 +46,7 @@ else
   mv "$temporary" "$config_root/config.json"
 fi
 
-for name in agent-workspaces freehand; do
+for name in agent-workspaces freehand freehand-acp; do
   [[ -f $install_root/bin/$name ]] || continue
   ln -sfn "$install_root/bin/$name" "$bin_root/$name"
   chmod +x "$install_root/bin/$name"

@@ -30,9 +30,31 @@ _LOWER_TIER_NOTE = (
 )
 
 
+def _route_early(raw: list[str]) -> int | None:
+    if not raw:
+        return None
+    if raw[0] in ("--version", "-V"):
+        print(f"freehand {backends.VERSION}")
+        return 0
+    if raw[0] == "auth":
+        import freehand_auth
+        return freehand_auth.main(raw[1:])
+    if raw[0] == "acp":
+        import freehand_acp
+        return freehand_acp.main(raw[1:])
+    if "--acp" in raw:
+        import freehand_acp
+        return freehand_acp.main([item for item in raw if item != "--acp"])
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    routed = _route_early(raw)
+    if routed is not None:
+        return routed
     parser = _parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw)
     try:
         return run(args)
     except KeyboardInterrupt:
@@ -45,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="freehand", description="Freehand coding agent harness")
+    parser.add_argument("--version", action="version", version=f"freehand {backends.VERSION}")
     parser.add_argument("--model", default="grok-4.7")
     parser.add_argument("--backend", choices=("openai", "xai", "anthropic", "gemini"))
     parser.add_argument("--reasoning-effort", dest="reasoning_effort")

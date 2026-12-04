@@ -69,7 +69,7 @@ fi
 [[ -f $config_root/config.json ]] || cp "$root/config/config.json" "$config_root/config.json"
 
 wrapper_path="$HOME/.local/bin:$HOME/.local/share/mise/shims:$HOME/.cargo/bin:$brew_prefix/opt/coreutils/libexec/gnubin:$brew_prefix/opt/findutils/libexec/gnubin:$brew_prefix/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-for name in agent-workspaces freehand; do
+for name in agent-workspaces freehand freehand-acp; do
   [[ -f $app_root/bin/$name ]] || continue
   target="$bin_root/$name"
   printf '#!%s/bin/bash\nexport PATH=%q:"$PATH"\nexec %q "$@"\n' "$brew_prefix" "$wrapper_path" "$app_root/bin/$name" >"$target"
