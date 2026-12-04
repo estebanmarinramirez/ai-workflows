@@ -356,7 +356,19 @@ def _build_env(overlay: dict[str, Any], target: str) -> dict[str, str]:
     return env
 
 
+def _raise_nofile() -> None:
+    try:
+        import resource
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        cap = 65536 if hard == resource.RLIM_INFINITY else min(hard, 65536)
+        if soft < cap:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (cap, hard))
+    except (ImportError, OSError, ValueError):
+        pass
+
+
 def _run_cmd(argv: list[str], cwd: Path, env: dict[str, str]) -> dict[str, Any]:
+    _raise_nofile()
     try:
         proc = subprocess.run(argv, cwd=str(cwd), env=env, capture_output=True, text=True, check=False)
         code, err = proc.returncode, proc.stderr[-4000:]
@@ -440,8 +452,13 @@ def cmd_verify(args: argparse.Namespace) -> dict[str, Any]:
                     is_check = argv[1] == str(item.get("check_alias"))
                     crates = list(item.get("check_crates" if is_check else "test_crates") or [])
                     if crates:
-                        prof = "agent-check" if is_check else "ci-test"
-                        fb = ["cargo", "check" if is_check else "test", "--profile", prof, *[part for c in crates for part in ("-p", str(c))]]
+                        crate_flags = [part for c in crates for part in ("-p", str(c))]
+                        if is_check:
+                            fb = ["cargo", "check", "--profile", "agent-check", *crate_flags]
+                        elif "known profiles:" in result["stderr_tail"] and shutil.which("cargo-nextest"):
+                            fb = ["cargo", "nextest", "run", "--cargo-profile", "ci-test", *crate_flags]
+                        else:
+                            fb = ["cargo", "test", "--profile", "ci-test", *crate_flags]
                         result = _run_cmd(fb, cwd, env)
                 ran.append(result)
                 commands_ok = commands_ok and result["exit_code"] == 0

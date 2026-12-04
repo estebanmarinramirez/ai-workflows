@@ -21,7 +21,8 @@ DEFAULTS = {'enabled':False, 'unknown_interactive':'warn', 'unknown_managed_prov
 PROFILES = {'agy':{'simple':('gemini-3.8-flash-high','low'),'standard':('claude-sonnet-5-5-high','medium'),'complex':('claude-sonnet-5-5-high','high')},
             'codex':{'simple':('gpt-6-luna','low'),'standard':('gpt-6.1-sol','medium'),'complex':('gpt-6.1-sol','high')},
             'claude':{'simple':('sonnet','low'),'standard':('sonnet','medium'),'complex':('opus','high')},
-            'grok':{'simple':('grok-4.7-build-fast','low'),'standard':('grok-4.7-build-fast','medium'),'complex':('grok-4.6','high')}}
+            'grok':{'simple':('grok-4.7-build-fast','low'),'standard':('grok-4.7-build-fast','medium'),'complex':('grok-4.6','high')},
+            'freehand':{'simple':('grok-4.7','low'),'standard':('grok-4.7','medium'),'complex':('grok-4.7','high')}}
 
 
 def configuration():

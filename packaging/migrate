@@ -10,18 +10,24 @@ if [[ -f $repo_root/config/providers/agy.json && ! -f $AW_PROVIDER_HOME/agy.json
   mkdir -p "$AW_PROVIDER_HOME"
   cp "$repo_root/config/providers/agy.json" "$AW_PROVIDER_HOME/agy.json"
 fi
+if [[ -f $repo_root/config/providers/freehand.json && ! -f $AW_PROVIDER_HOME/freehand.json ]]; then
+  mkdir -p "$AW_PROVIDER_HOME"
+  cp "$repo_root/config/providers/freehand.json" "$AW_PROVIDER_HOME/freehand.json"
+fi
 
-# Normalize retired layout labels and register agy defaults without replacing user-owned policy.
+# Normalize retired layout labels and register agy/freehand defaults without replacing user-owned policy.
 if [[ -f $AW_CONFIG_FILE ]]; then
   temporary=$(mktemp "$AW_CONFIG_HOME/.config.json.XXXXXX")
   jq '
     (if .default_layout == "three-plus-integration" then .default_layout = "three-plus-orchestrator" else . end)
     | (if (.providers | type) == "array" then
-         if (.providers | index("agy")) == null then .providers = (["agy"] + .providers) else . end
+         (if (.providers | index("agy")) == null then .providers = (["agy"] + .providers) else . end)
+         | .providers = [.providers[] | select(. != "freehand")]
        else
          .providers = ["agy", "claude", "codex", "grok"]
        end)
-    | .model_policy = ((.model_policy // {}) | if has("agy") then . else . + {agy: {model: "claude-sonnet-5-5-high", effort: "high"}} end)
+    | .model_policy = ((.model_policy // {})
+        | (if has("agy") then . else . + {agy: {model: "claude-sonnet-5-5-high", effort: "high"}} end))
     | (if (.routing | type) == "object" and (.routing.profiles | type) == "object" then
          .routing.profiles.simple = ((.routing.profiles.simple // {}) | if has("agy") then . else . + {agy: {model: "gemini-3.8-flash-high", effort: "medium", pressure_effort: "low"}} end)
          | .routing.profiles.standard = ((.routing.profiles.standard // {}) | if has("agy") then . else . + {agy: {effort: "high", pressure_effort: "medium"}} end)
