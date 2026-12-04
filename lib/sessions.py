@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-platform provider session ID discovery and listing across agy, claude, codex, and grok."""
+"""Cross-platform provider session ID discovery and listing across agy, claude, codex, grok, and freehand."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import subprocess
 import sys
 from urllib.parse import quote, unquote
 
-PROVIDERS = ('agy', 'claude', 'codex', 'grok')
+PROVIDERS = ('agy', 'claude', 'codex', 'grok', 'freehand')
 _USER_REQUEST_RE = re.compile(r'<USER_REQUEST>\s*(.*?)(?:</USER_REQUEST>|\Z)', re.DOTALL)
 _SYSTEM_MSG_RE = re.compile(r'<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>', re.DOTALL)
 _AGY_CWD_RE = re.compile(r'Command Working Directory:\s*([^\r\n]+)')
@@ -690,6 +690,52 @@ def _live_tmux_sessions(target_dir: str = '', provider_filter: str = '') -> list
     return rows
 
 
+def _freehand_sessions_root() -> Path:
+    base = os.environ.get('XDG_DATA_HOME') or str(Path.home() / '.local' / 'share')
+    return Path(base) / 'agent-workspaces' / 'freehand-sessions'
+
+
+def _scan_freehand(target_dir: str = '') -> list[dict]:
+    root = _freehand_sessions_root()
+    if not root.is_dir():
+        return []
+    rows: list[dict] = []
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.is_dir() or entry.name.startswith('.'):
+            continue
+        meta_path = entry / 'meta.json'
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding='utf-8'))
+            mtime_ns = meta_path.stat().st_mtime_ns
+        except (OSError, ValueError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+        sid = str(meta.get('session_id') or entry.name).strip()
+        if not sid:
+            continue
+        cwd = str(meta.get('cwd') or '').strip()
+        if target_dir and (not cwd or not _paths_match(cwd, target_dir)):
+            continue
+        updated_at = _normalize_timestamp(meta.get('updated_at'), mtime_ns)
+        rows.append({
+            'provider': 'freehand',
+            'session_id': sid,
+            'directory': _canonical_dir(cwd) if cwd else '',
+            'updated_at': updated_at,
+            'title': _clean_title(str(meta.get('title') or '')),
+            '_mtime_ns': mtime_ns,
+            '_sort_ts': _parse_epoch(updated_at, mtime_ns),
+        })
+    return rows
+
+
 def _scan_provider(provider: str, target_dir: str = '') -> list[dict]:
     if provider == 'agy':
         return _scan_agy(target_dir)
@@ -699,6 +745,8 @@ def _scan_provider(provider: str, target_dir: str = '') -> list[dict]:
         return _scan_codex(target_dir)
     if provider == 'grok':
         return _scan_grok(target_dir)
+    if provider == 'freehand':
+        return _scan_freehand(target_dir)
     raise ValueError(f'unknown provider: {provider}')
 
 

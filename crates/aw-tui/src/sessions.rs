@@ -120,6 +120,7 @@ pub struct SessionScanRoots {
     pub claude_projects_dir: PathBuf,
     pub codex_sessions_dir: PathBuf,
     pub grok_sessions_dir: PathBuf,
+    pub freehand_sessions_dir: PathBuf,
 }
 
 impl SessionScanRoots {
@@ -135,7 +136,17 @@ impl SessionScanRoots {
             claude_projects_dir: home.join(".claude/projects"),
             codex_sessions_dir: codex_home.join("sessions"),
             grok_sessions_dir: home.join(".grok/sessions"),
+            freehand_sessions_dir: freehand_sessions_dir(home),
         }
+    }
+}
+
+fn freehand_sessions_dir(home: &Path) -> PathBuf {
+    match env::var("XDG_DATA_HOME") {
+        Ok(value) if !value.trim().is_empty() => {
+            PathBuf::from(value).join("agent-workspaces/freehand-sessions")
+        }
+        _ => home.join(".local/share/agent-workspaces/freehand-sessions"),
     }
 }
 
@@ -254,7 +265,7 @@ pub fn query_tmux_live_state() -> TmuxLiveState {
 }
 
 fn infer_provider_from_role(role: &str) -> String {
-    for p in ["agy", "claude", "codex", "grok"] {
+    for p in ["agy", "claude", "codex", "grok", "freehand"] {
         if role == p || role.starts_with(&format!("{p}-")) {
             return p.to_string();
         }
@@ -341,6 +352,10 @@ pub fn scan_saved_sessions(
     out.extend(scan_grok_sessions(
         &roots.grok_sessions_dir,
         known_dirs,
+        limit_per_provider,
+    ));
+    out.extend(scan_freehand_sessions(
+        &roots.freehand_sessions_dir,
         limit_per_provider,
     ));
     out.sort_by(|a, b| {
@@ -1093,6 +1108,115 @@ fn parse_codex_jsonl(path: &Path, mtime: u64) -> Option<SessionRecord> {
         model: None,
         effort: None,
         profile: None,
+    })
+}
+
+fn scan_freehand_sessions(root: &Path, limit: usize) -> Vec<SessionRecord> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut session_dirs: Vec<(u64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() || !path.join("meta.json").is_file() {
+            continue;
+        }
+        session_dirs.push((mtime_secs(&meta), path));
+    }
+    session_dirs.sort_by_key(|item| std::cmp::Reverse(item.0));
+    session_dirs.truncate(limit);
+    session_dirs
+        .into_iter()
+        .filter_map(|(mtime, dir)| parse_freehand_session_dir(&dir, mtime))
+        .collect()
+}
+
+fn parse_freehand_session_dir(session_dir: &Path, mtime: u64) -> Option<SessionRecord> {
+    let dir_sid = session_dir.file_name().and_then(|s| s.to_str())?.to_string();
+    let meta_path = session_dir.join("meta.json");
+    let raw = fs::read_to_string(&meta_path).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    if !val.is_object() {
+        return None;
+    }
+    let session_id = val
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(dir_sid.as_str())
+        .to_string();
+    let cwd = val.get("cwd").and_then(|v| v.as_str()).unwrap_or("").trim();
+    let directory = if cwd.is_empty() {
+        PathBuf::new()
+    } else {
+        PathBuf::from(cwd)
+    };
+    let mut title = val
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if title.is_empty() {
+        title = "Freehand session".to_string();
+    }
+    let updated_iso = val
+        .get("updated_at")
+        .or_else(|| val.get("created_at"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let iso_epoch = parse_iso_approx_epoch(&updated_iso);
+    let sort_epoch = if iso_epoch > 0 { iso_epoch } else { mtime };
+    let model = val
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let profile = val
+        .get("profile")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let transcript = session_dir.join("transcript.json");
+    let transcript_path = if transcript.is_file() {
+        Some(transcript)
+    } else {
+        Some(meta_path)
+    };
+    Some(SessionRecord {
+        state: SessionLiveness::Saved,
+        provider: "freehand".to_string(),
+        session_id,
+        has_provider_sid: true,
+        target_label: directory
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("freehand")
+            .to_string(),
+        directory,
+        workspace_id: None,
+        branch: None,
+        updated_at: format_compact_timestamp(&updated_iso, sort_epoch),
+        sort_epoch_secs: sort_epoch,
+        title: truncate_clean(&title, 84),
+        transcript_path,
+        tmux_session: None,
+        tmux_panel_session: None,
+        role: None,
+        model,
+        effort: None,
+        profile,
     })
 }
 

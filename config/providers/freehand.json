@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "id": "freehand",
+  "label": "Freehand (Bitter Lesson)",
+  "executable": "freehand",
+  "process_pattern": "-freehand,",
+  "fresh": [
+    "freehand",
+    "--model",
+    "grok-4.7",
+    "--reasoning-effort",
+    "xhigh"
+  ],
+  "resume": [
+    "freehand",
+    "--resume",
+    "{session_id}",
+    "--model",
+    "grok-4.7",
+    "--reasoning-effort",
+    "xhigh"
+  ],
+  "continue": [
+    "freehand",
+    "--continue",
+    "--model",
+    "grok-4.7",
+    "--reasoning-effort",
+    "xhigh"
+  ],
+  "profiles": {
+    "safe": [
+      "--profile",
+      "safe"
+    ],
+    "trusted": [
+      "--profile",
+      "trusted"
+    ],
+    "yolo": [
+      "--profile",
+      "yolo"
+    ],
+    "pillar-writer": [
+      "--profile",
+      "pillar-writer"
+    ],
+    "pillar-reader": [
+      "--profile",
+      "pillar-reader"
+    ]
+  },
+  "models": [
+    {
+      "id": "grok-4.7",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ]
+    },
+    {
+      "id": "claude-opus-5-5",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ]
+    },
+    {
+      "id": "gpt-6-astra",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ]
+    },
+    {
+      "id": "gemini-4-carbon",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ]
+    },
+    {
+      "id": "mlx-qwen3.6-27b",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ]
+    }
+  ],
+  "catalog_reviewed_at": "2026-12-04",
+  "repository": "https://arxiv.org/abs/2612.02442"
+}

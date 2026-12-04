@@ -222,7 +222,7 @@ case "$cmd" in
     provider=${1:?provider}; directory=${2:?directory}; shift 2
     preferred=''
     if (($#)) && [[ $1 != --* ]]; then preferred=$1; shift; fi
-    case "$provider" in agy|claude|codex|grok) ;; *) aw_die "unknown provider: $provider" ;; esac
+    case "$provider" in agy|claude|codex|grok|freehand) ;; *) aw_die "unknown provider: $provider" ;; esac
     found=$(python3 "$AW_SESSION_HELPER" discover "$provider" "$directory" "$preferred" "$@")
     if [[ -n $found ]]; then printf '%s\n' "$found"; fi
     ;;

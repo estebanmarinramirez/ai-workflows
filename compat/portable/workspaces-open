@@ -307,7 +307,7 @@ discover_available_providers() {
     [[ -n $p ]] && raw+=("$p")
   done < <(agent-workspaces available-providers 2>/dev/null || true)
 
-  for p in agy claude codex grok; do
+  for p in agy claude codex grok freehand; do
     if provider_executable_exists "$p" && provider_not_disabled "$p"; then
       raw+=("$p")
     fi
@@ -317,7 +317,7 @@ discover_available_providers() {
   for p in "${raw[@]}"; do present["$p"]=1; done
 
   declare -A emitted=()
-  for p in agy claude codex grok "${raw[@]}"; do
+  for p in agy claude codex grok freehand "${raw[@]}"; do
     if [[ -n ${present[$p]:-} && -z ${emitted[$p]:-} ]]; then
       emitted["$p"]=1
       ordered+=("$p")
@@ -691,7 +691,7 @@ while i < len(tokens):
         if tok.startswith("--effort="):
             i += 1
             continue
-    elif provider == "grok":
+    elif provider in ("grok", "freehand"):
         if tok == "--reasoning-effort" and i + 1 < len(tokens):
             i += 2
             continue
@@ -710,7 +710,7 @@ while i < len(tokens):
 
 if provider in ("agy", "claude"):
     cleaned.extend(["--effort", effort])
-elif provider == "grok":
+elif provider in ("grok", "freehand"):
     cleaned.extend(["--reasoning-effort", effort])
 elif provider == "codex":
     cleaned.extend(["-c", f'model_reasoning_effort="{effort}"'])

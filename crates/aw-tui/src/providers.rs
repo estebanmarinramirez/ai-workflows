@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub const PREFERRED_PROVIDER_ORDER: [&str; 4] = ["agy", "claude", "codex", "grok"];
+pub const PREFERRED_PROVIDER_ORDER: [&str; 5] = ["agy", "claude", "codex", "grok", "freehand"];
 
 pub const PERMISSION_PROFILES: [&str; 5] = [
     "pillar-writer",
@@ -407,7 +407,45 @@ pub fn builtin_provider_catalog() -> Vec<ProviderSpec> {
             models: grok_models,
             profiles: grok_profiles,
         },
+        freehand_provider_spec(),
     ]
+}
+
+fn freehand_provider_spec() -> ProviderSpec {
+    let efforts: Vec<String> = ["low", "medium", "high", "xhigh"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let models = [
+        "grok-4.7",
+        "claude-opus-5-5",
+        "gpt-6-astra",
+        "gemini-4-carbon",
+        "mlx-qwen3.6-27b",
+    ]
+    .into_iter()
+    .map(|id| ProviderModelSpec {
+        id: id.to_string(),
+        efforts: efforts.clone(),
+    })
+    .collect();
+    let mut profiles = BTreeMap::new();
+    for profile in ["safe", "trusted", "yolo", "pillar-writer", "pillar-reader"] {
+        profiles.insert(
+            profile.to_string(),
+            vec!["--profile".to_string(), profile.to_string()],
+        );
+    }
+    ProviderSpec {
+        id: "freehand".to_string(),
+        label: "Freehand (Bitter Lesson)".to_string(),
+        executable: "freehand".to_string(),
+        installed: false,
+        default_model: "grok-4.7".to_string(),
+        default_effort: "xhigh".to_string(),
+        models,
+        profiles,
+    }
 }
 
 pub fn discover_providers(
@@ -512,7 +550,7 @@ pub fn discover_providers(
         spec.installed = is_executable_available(&spec.executable, &search_dirs);
     }
 
-    // Order strictly: preferred order (agy, claude, codex, grok), installed first if any installed,
+    // Order strictly: preferred order (agy, claude, codex, grok, freehand), installed first if any installed,
     // followed by any custom provider manifests alphabetically.
     let mut ordered = Vec::with_capacity(by_id.len());
     let mut visited = HashSet::new();

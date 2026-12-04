@@ -249,6 +249,37 @@ if filter_provider in ("", "grok"):
                 "title": "Grok Build session",
             })
 
+if filter_provider in ("", "freehand"):
+    xdg = os.environ.get("XDG_DATA_HOME") or str(home / ".local" / "share")
+    freehand_root = Path(xdg) / "agent-workspaces" / "freehand-sessions"
+    if freehand_root.is_dir():
+        rows = []
+        for entry in freehand_root.iterdir():
+            meta_path = entry / "meta.json"
+            if not entry.is_dir() or not meta_path.is_file():
+                continue
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(meta, dict):
+                continue
+            sid = str(meta.get("session_id") or entry.name).strip()
+            cwd = str(meta.get("cwd") or "")
+            if not sid or (resolved_dir and not dir_matches(cwd)):
+                continue
+            updated = str(meta.get("updated_at") or iso_from_mtime(meta_path))
+            rows.append((updated, {
+                "provider": "freehand",
+                "session_id": sid,
+                "updated_at": updated,
+                "directory": cwd,
+                "title": clean_one_line(str(meta.get("title") or "Freehand session")) or "Freehand session",
+            }))
+        rows.sort(reverse=True)
+        for _, rec in rows[:limit]:
+            records.append(rec)
+
 records.sort(key=lambda r: r.get("updated_at", ""), reverse=True)
 records = records[:limit]
 

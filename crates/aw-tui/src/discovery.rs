@@ -509,7 +509,7 @@ pub fn discover_workspace_snapshot(
         worktree_sets.append(&mut matching_sets);
     }
 
-    // Native Rust <10ms Session ID scanner across agy, claude, codex, grok + optional CLI enrichment
+    // Native Rust <10ms Session ID scanner across agy, claude, codex, grok, freehand + optional CLI enrichment
     let mut known_dirs: Vec<PathBuf> = repositories.iter().map(|r| r.local_path.clone()).collect();
     for p in &pillars {
         if !known_dirs.contains(&p.checkout_path) {

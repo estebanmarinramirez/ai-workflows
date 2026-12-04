@@ -262,7 +262,7 @@ fn launch_configurator_modes_providers_and_resume_session_build_exact_commands()
 }
 
 #[test]
-fn native_session_scanner_parses_agy_claude_codex_and_grok_fixtures() {
+fn native_session_scanner_parses_agy_claude_codex_grok_and_freehand_fixtures() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = tmp.path();
     let repo_dir = root.join("in-review/trading-system");
@@ -275,6 +275,7 @@ fn native_session_scanner_parses_agy_claude_codex_and_grok_fixtures() {
         claude_projects_dir: root.join("claude-projects"),
         codex_sessions_dir: root.join("codex-sessions"),
         grok_sessions_dir: root.join("grok-sessions"),
+        freehand_sessions_dir: root.join("freehand-sessions"),
     };
 
     // 1. Synthetic `agy` brain/<uuid>/.system_generated/logs/transcript.jsonl (with emoji in prompt to verify sanitization)
@@ -365,15 +366,42 @@ fn native_session_scanner_parses_agy_claude_codex_and_grok_fixtures() {
     )
     .unwrap();
 
+    // 5. Synthetic freehand sessions/<sid>/meta.json
+    let freehand_sid = "freehandsid0123456789abcdef01234567";
+    let freehand_dir = scan_roots.freehand_sessions_dir.join(freehand_sid);
+    std::fs::create_dir_all(&freehand_dir).unwrap();
+    std::fs::write(
+        freehand_dir.join("meta.json"),
+        serde_json::json!({
+            "session_id": freehand_sid,
+            "cwd": ml_dir.display().to_string(),
+            "model": "grok-4.7",
+            "backend": "xai",
+            "profile": "pillar-writer",
+            "title": "Freehand metal batching",
+            "updated_at": "2026-11-30T17:30:00Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(freehand_dir.join("transcript.json"), "[]\n").unwrap();
+
     let known_dirs = vec![repo_dir.clone(), ml_dir.clone()];
     let discovered = scan_saved_sessions(&scan_roots, &known_dirs, 30);
-    assert_eq!(discovered.len(), 4);
+    assert_eq!(discovered.len(), 5);
 
     let providers_found: HashSet<&str> = discovered.iter().map(|s| s.provider.as_str()).collect();
     assert_eq!(
         providers_found,
-        HashSet::from(["agy", "claude", "codex", "grok"])
+        HashSet::from(["agy", "claude", "codex", "grok", "freehand"])
     );
+
+    let freehand_rec = discovered.iter().find(|s| s.provider == "freehand").unwrap();
+    assert_eq!(freehand_rec.session_id, freehand_sid);
+    assert_eq!(freehand_rec.directory, ml_dir);
+    assert!(freehand_rec.title.contains("Freehand metal batching"));
+    assert_eq!(freehand_rec.model.as_deref(), Some("grok-4.7"));
+    assert_eq!(freehand_rec.profile.as_deref(), Some("pillar-writer"));
 
     let agy_rec = discovered.iter().find(|s| s.provider == "agy").unwrap();
     assert_eq!(agy_rec.session_id, agy_sid);
@@ -425,7 +453,7 @@ fn native_session_scanner_parses_agy_claude_codex_and_grok_fixtures() {
         &state_template.repositories,
         &state_template.pillars,
     );
-    assert_eq!(unified.len(), 5);
+    assert_eq!(unified.len(), 6);
     assert_eq!(unified[0].state, SessionLiveness::Live);
     assert_eq!(unified[0].session_id, agy_sid);
     assert_eq!(unified[0].target_label, "pillar/ml");

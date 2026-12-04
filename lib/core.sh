@@ -364,7 +364,7 @@ aw_provider_command() {
   case "$provider" in
     codex) effort_flag=config ;;
     agy|claude) effort_flag=--effort ;;
-    grok) effort_flag=--reasoning-effort ;;
+    grok|freehand) effort_flag=--reasoning-effort ;;
   esac
   command_json=$(jq -c --arg model "$model" --arg effort "$effort" --arg flag "$effort_flag" '
     def reasoning: test("^model_reasoning_effort\\s*=");
@@ -410,11 +410,13 @@ aw_orchestrator_prompt_idle() {
     codex) content=$(awk '/^[[:space:]]*›/ {last=$0} END {print last}' <<<"$content") ;;
     claude|grok) content=$(awk '/^[[:space:]]*❯/ {last=$0} END {print last}' <<<"$content") ;;
     agy) content=$(awk '/^[[:space:]]*(❯|›|>)/ {last=$0} END {print last}' <<<"$content") ;;
+    freehand) content=$(awk '/^[[:space:]]*freehand>/ {last=$0} END {print last}' <<<"$content") ;;
   esac
   case "$provider" in
     codex) grep -Eq '^[[:space:]]*›([[:space:]]+Ask Codex to do anything)?[[:space:]]*$' <<<"$content" ;;
     claude|grok) grep -Eq '^[[:space:]]*❯[[:space:]]*$' <<<"$content" ;;
     agy) grep -Eq '^[[:space:]]*(❯|›|>)([[:space:]]+(Type a message[^[:cntrl:]]*|Ask Antigravity[^[:cntrl:]]*))?[[:space:]]*$' <<<"$content" ;;
+    freehand) grep -Eq '^[[:space:]]*freehand>[[:space:]]*$' <<<"$content" ;;
     *) return 1 ;;
   esac
 }
