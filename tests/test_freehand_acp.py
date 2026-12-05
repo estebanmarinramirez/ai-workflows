@@ -424,19 +424,25 @@ class AcpTests(unittest.TestCase):
         token = 'codex-access-token'
         self.write_json(self.home / '.codex' / 'auth.json', {'tokens': {'access_token': token}})
         proc = self.run_bin('freehand-acp', ['auth', 'status', '--json'])
-        self.assertEqual(json.loads(proc.stdout)['providers'], ['openai'])
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(json.loads(proc.stdout)['providers'], [])
         self.assertNotIn(token, proc.stdout + proc.stderr)
         (self.home / '.codex' / 'auth.json').unlink()
 
         opencode_secret = 'opencode-xai-secret'
         self.write_json(
             self.home / '.local' / 'share' / 'opencode' / 'auth.json',
-            {'xai': {'key': opencode_secret}, 'google': {'access': 'google-access-secret'}},
+            {
+                'xai': {'type': 'api', 'key': opencode_secret},
+                'google': {'type': 'api', 'key': 'google-api-secret'},
+                'openai': {'type': 'oauth', 'access': 'openai-oauth-secret'},
+            },
         )
         proc = self.run_bin('freehand', ['auth', 'status', '--json'])
         self.assertEqual(json.loads(proc.stdout)['providers'], ['xai', 'gemini'])
         self.assertNotIn(opencode_secret, proc.stdout + proc.stderr)
-        self.assertNotIn('google-access-secret', proc.stdout + proc.stderr)
+        self.assertNotIn('google-api-secret', proc.stdout + proc.stderr)
+        self.assertNotIn('openai-oauth-secret', proc.stdout + proc.stderr)
         (self.home / '.local' / 'share' / 'opencode' / 'auth.json').unlink()
 
         grok_secret = 'grok-cred-secret'

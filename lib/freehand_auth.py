@@ -91,11 +91,6 @@ def _codex_openai() -> str:
     key = data.get("OPENAI_API_KEY")
     if isinstance(key, str) and key.strip():
         return key.strip()
-    tokens = data.get("tokens")
-    if isinstance(tokens, dict):
-        access = tokens.get("access_token")
-        if isinstance(access, str) and access.strip():
-            return access.strip()
     return ""
 
 
@@ -145,10 +140,11 @@ def _entry_secret(entry: object) -> str:
         return entry.strip()
     if not isinstance(entry, dict):
         return ""
-    for field in ("key", "access"):
-        value = entry.get(field)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
+    if entry.get("type") == "oauth":
+        return ""
+    value = entry.get("key")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
     return ""
 
 

@@ -65,7 +65,13 @@ def map_model_error(exc: BaseException) -> dict[str, Any] | None:
     match = re.search(r"HTTP (\d+)", text)
     status = int(match.group(1)) if match else None
     lowered = text.lower()
-    if status == 401 or "unauthorized" in lowered:
+    if (
+        status == 401
+        or "unauthorized" in lowered
+        or "incorrect api key" in lowered
+        or "invalid api key" in lowered
+        or "invalid_api_key" in lowered
+    ):
         return {"code": -32000, "message": "Authentication required", "data": {"status": 401}}
     if status == 402:
         return {"code": -32003, "message": "Payment required", "data": {"status": 402}}
