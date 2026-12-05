@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import re
 from dataclasses import dataclass
 import urllib.error
 import urllib.parse
@@ -430,18 +432,65 @@ def visible_text(backend: str, assistant: dict) -> str:
     return ""
 
 
+_OFFICIAL_HOSTS = {
+    "xai": ("api.x.ai",),
+    "openai": ("api.openai.com",),
+    "anthropic": ("api.anthropic.com",),
+    "gemini": ("generativelanguage.googleapis.com",),
+}
+_KEEP_ENV_EXACT = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "TERM",
+    "COLORTERM", "TZ", "VIRTUAL_ENV", "CONDA_PREFIX",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+    "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR", "DEVELOPER_DIR", "SDKROOT",
+})
+_KEEP_ENV_PREFIXES = ("LC_", "AW_", "CARGO_", "RUST", "PYTHON", "SCCACHE_")
+_SECRET_ENV_RE = re.compile(r"(?:_API_KEY|_SECRET|_TOKEN|_PASSWORD|_PASSWD|_CREDENTIAL|PRIVATE_KEY)", re.IGNORECASE)
+
+
+def sanitized_bash_env(session_dir: object, transcript: object) -> dict[str, str]:
+    env: dict[str, str] = {}
+    for key, value in os.environ.items():
+        if not _SECRET_ENV_RE.search(key) and (key in _KEEP_ENV_EXACT or key.startswith(_KEEP_ENV_PREFIXES)):
+            env[key] = value
+    env["FREEHAND_SESSION"] = str(session_dir)
+    env["FREEHAND_TRANSCRIPT"] = str(transcript)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _validate_base_url(backend: str, base_url: str) -> tuple[str, str, bool]:
+    parsed = urllib.parse.urlparse(base_url)
+    scheme, host = parsed.scheme.lower(), (parsed.hostname or "").lower()
+    if scheme not in ("https", "http") or not host or parsed.username or parsed.password:
+        raise RuntimeError(f"unsafe {backend} base URL: {base_url}")
+    loopback = _is_loopback_host(host)
+    if scheme != "https" and not loopback:
+        raise RuntimeError(f"refusing cleartext HTTP for non-loopback {backend} endpoint: {base_url}")
+    return scheme, host, loopback
+
+
 def resolve_endpoint(backend: str) -> tuple[str, str]:
     if backend == "xai":
-        base = os.environ.get("XAI_BASE_URL") or "https://api.x.ai/v1"
-        return base.rstrip("/"), _api_key("XAI_API_KEY", base)
+        base = (os.environ.get("XAI_BASE_URL") or "").strip() or "https://api.x.ai/v1"
+        return base.rstrip("/"), _api_key("XAI_API_KEY", base, "xai")
     if backend == "anthropic":
-        base = os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
-        return base.rstrip("/"), _api_key("ANTHROPIC_API_KEY", base)
+        base = (os.environ.get("ANTHROPIC_BASE_URL") or "").strip() or "https://api.anthropic.com"
+        return base.rstrip("/"), _api_key("ANTHROPIC_API_KEY", base, "anthropic")
     if backend == "gemini":
-        base = os.environ.get("GEMINI_BASE_URL") or "https://generativelanguage.googleapis.com/v1beta"
-        return base.rstrip("/"), _api_key("GEMINI_API_KEY", base)
-    base = os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
-    return base.rstrip("/"), _api_key("OPENAI_API_KEY", base)
+        base = (os.environ.get("GEMINI_BASE_URL") or "").strip() or "https://generativelanguage.googleapis.com/v1beta"
+        return base.rstrip("/"), _api_key("GEMINI_API_KEY", base, "gemini")
+    base = (os.environ.get("OPENAI_BASE_URL") or "").strip() or "https://api.openai.com/v1"
+    return base.rstrip("/"), _api_key("OPENAI_API_KEY", base, "openai")
 
 
 _ENV_BACKEND = {
@@ -452,16 +501,28 @@ _ENV_BACKEND = {
 }
 
 
-def _api_key(env_name: str, base_url: str) -> str:
-    key = os.environ.get(env_name, "").strip()
-    if not key:
-        backend = _ENV_BACKEND.get(env_name, "")
-        if backend:
-            key = freehand_auth.resolve_api_key(backend).strip()
-    if key:
-        return key
-    host = (urllib.parse.urlparse(base_url).hostname or "").lower()
-    if host in ("127.0.0.1", "localhost", "::1"):
+def _api_key(env_name: str, base_url: str, backend: str = "") -> str:
+    resolved_backend = backend or _ENV_BACKEND.get(env_name, "")
+    _scheme, host, loopback = _validate_base_url(resolved_backend or "openai", base_url)
+    trusted_official = loopback or host in _OFFICIAL_HOSTS.get(resolved_backend, ())
+    official_key = os.environ.get(env_name, "").strip()
+    endpoint_key = os.environ.get(f"AGENT_ENDPOINT_{env_name}", "").strip()
+    disk_key = (
+        freehand_auth.resolve_api_key(resolved_backend).strip()
+        if (not official_key and not endpoint_key and resolved_backend)
+        else ""
+    )
+    if endpoint_key and (not official_key or not trusted_official):
+        return endpoint_key
+    if official_key:
+        if not trusted_official:
+            raise RuntimeError(f"refusing to send {env_name} to untrusted host {host}")
+        return official_key
+    if disk_key:
+        if not trusted_official:
+            raise RuntimeError(f"refusing to send stored {resolved_backend} credential to untrusted host {host}")
+        return disk_key
+    if loopback:
         return "local"
     raise RuntimeError(f"missing {env_name} for {base_url}")
 
@@ -484,11 +545,17 @@ def complete(
     return _complete_chat(base_url, api_key, model, messages, reasoning_effort, wire, tools)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(req.full_url, code, f"refusing HTTP redirect ({code})", headers, fp)
+
+
 def _post_json(url: str, headers: dict[str, str], payload: dict) -> dict:
     data = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    opener = urllib.request.build_opener(_NoRedirectHandler)
     try:
-        with urllib.request.urlopen(request, timeout=600) as response:
+        with opener.open(request, timeout=600) as response:
             body = response.read()
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:2000]

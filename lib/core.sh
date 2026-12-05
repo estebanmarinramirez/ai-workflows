@@ -291,7 +291,7 @@ aw_provider_command() {
   provider=$(jq -r --arg provider "$provider" '.provider // $provider' <<<"$selection")
   local manifest="$AW_PROVIDER_HOME/$provider.json"
   [[ -f $manifest ]] || aw_die "unknown provider: $provider"
-  if [[ -n $workspace_root && -f $workspace_root/workspace.json && $role != orchestrator ]]; then
+  if [[ -n $workspace_root && -f $workspace_root/workspace.json ]]; then
     local layout_mode pillar_lead role_assignment
     layout_mode=$(jq -r '.layout_mode // empty' "$workspace_root/workspace.json" 2>/dev/null || true)
     if [[ $layout_mode == pillar || $layout_mode == pillar-slice ]]; then
@@ -301,7 +301,13 @@ aw_provider_command() {
       fi
       [[ -n $pillar_lead ]] || pillar_lead=$(jq -r '.lead // (.agents[0].role // empty)' "$workspace_root/workspace.json" 2>/dev/null || true)
       role_assignment=$(jq -r --arg role "$role" '([.agents[]? | select(.role==$role) | .assignment_role][0]) // empty' "$workspace_root/workspace.json" 2>/dev/null || true)
-      if [[ $role == reviewer || $role == verifier || $role_assignment == reviewer || $role_assignment == verifier ]]; then
+      if [[ $role == orchestrator ]]; then
+        if [[ $profile == safe || $profile == pillar-reader ]]; then
+          profile=pillar-reader
+        else
+          profile=pillar-writer
+        fi
+      elif [[ $role == reviewer || $role == verifier || $role_assignment == reviewer || $role_assignment == verifier ]]; then
         profile=pillar-reader
       elif [[ $role == lead || $role_assignment == lead || ( -n $pillar_lead && $role == "$pillar_lead" ) ]]; then
         [[ $profile == trusted || $profile == pillar-writer ]] && profile=pillar-writer

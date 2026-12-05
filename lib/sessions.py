@@ -655,7 +655,7 @@ def _live_tmux_sessions(target_dir: str = '', provider_filter: str = '') -> list
             ],
             text=True,
             stderr=subprocess.DEVNULL,
-            timeout=2,
+            timeout=5,
         )
     except (OSError, subprocess.SubprocessError):
         return []

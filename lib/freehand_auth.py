@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 
 _PROVIDERS = ("xai", "openai", "anthropic", "gemini")
@@ -107,6 +108,19 @@ def _opencode_pairs() -> list[tuple[str, str]]:
     return pairs
 
 
+def _is_grok_oauth_record(data: dict) -> bool:
+    for key in ("type", "auth_type", "authMode", "mode"):
+        if str(data.get(key) or "").strip().lower() == "oauth":
+            return True
+    if any(k in data for k in ("refresh_token", "refreshToken", "oauth", "id_token", "idToken", "grok.com")):
+        return True
+    for key in ("provider", "source", "host", "domain", "origin", "issuer", "url", "auth_url", "login_url", "base_url", "endpoint", "audience"):
+        val = data.get(key)
+        if isinstance(val, str) and "grok.com" in val.lower():
+            return True
+    return False
+
+
 def _grok_secret() -> str:
     paths = [
         Path.home() / ".grok" / "credentials.json",
@@ -115,7 +129,7 @@ def _grok_secret() -> str:
     ]
     for path in paths:
         data = _read_json(path)
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or _is_grok_oauth_record(data):
             continue
         for field in ("api_key", "xai_api_key", "token"):
             value = data.get(field)
@@ -149,9 +163,27 @@ def _entry_secret(entry: object) -> str:
 
 
 def _read_json(path: Path) -> object | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        if not path.is_file() or path.stat().st_size > _MAX_AUTH_BYTES:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_AUTH_BYTES:
             return None
-        return json.loads(path.read_text(encoding="utf-8-sig"))
+        chunks: list[bytes] = []
+        total = 0
+        while total <= _MAX_AUTH_BYTES:
+            block = os.read(fd, min(65536, _MAX_AUTH_BYTES + 1 - total))
+            if not block:
+                break
+            chunks.append(block)
+            total += len(block)
+        if total > _MAX_AUTH_BYTES:
+            return None
+        return json.loads(b"".join(chunks).decode("utf-8-sig"))
     except (OSError, ValueError):
         return None
+    finally:
+        os.close(fd)

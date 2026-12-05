@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import threading
 from typing import Any
@@ -17,6 +18,8 @@ import freehand_backends as backends
 
 MAX_TURNS = 200
 DEFAULT_TIMEOUT_S = 120
+MAX_WRITE_BYTES = 1_048_576
+_RESERVED_SESSION_FILES = frozenset({"meta.json", "transcript.json"})
 FILE_TOOLS = ("read_file", "write_file", "list_dir")
 _PATH_SCHEMA = {"type": "string", "description": "Workspace-relative or absolute path."}
 _CONTENT_SCHEMA = {"type": "string", "description": "UTF-8 file contents."}
@@ -333,6 +336,9 @@ def _perform_file(server: Any, session: Any, call: backends.ToolCall, call_id: s
         _tool_call(server, session.session_id, call_id, name, "edit", str(session.cwd))
         return "error: content must be a string", "failed"
     try:
+        requested = Path(raw_path)
+        if not requested.is_absolute():
+            requested = session.cwd / requested
         resolved, zone = classify_path(session.cwd, session.session_dir, raw_path)
     except (OSError, RuntimeError) as exc:
         _tool_call(server, session.session_id, call_id, name, _kind_for(name), str(session.cwd))
@@ -344,6 +350,15 @@ def _perform_file(server: Any, session: Any, call: backends.ToolCall, call_id: s
     if zone == "outside":
         _tool_call(server, session.session_id, call_id, title, kind, location)
         return "error: path is outside workspace", "failed"
+    if name == "write_file":
+        content = arguments.get("content")
+        assert isinstance(content, str)
+        if len(content.encode("utf-8")) > MAX_WRITE_BYTES:
+            _tool_call(server, session.session_id, call_id, title, kind, location)
+            return f"error: content exceeds {MAX_WRITE_BYTES} byte write limit", "failed"
+        if zone == "session" and _is_reserved_session_path(resolved, session.session_dir):
+            _tool_call(server, session.session_id, call_id, title, kind, location)
+            return "error: cannot overwrite reserved session file", "failed"
     if zone == "workspace":
         decision = _permission(server, session, call_id, title, kind, location)
         if decision == "cancel":
@@ -361,7 +376,7 @@ def _perform_file(server: Any, session: Any, call: backends.ToolCall, call_id: s
             return _list_dir(resolved), "completed"
         content = arguments.get("content")
         assert isinstance(content, str)
-        return _write_file(resolved, content, session.cwd, session.session_dir), "completed"
+        return _write_file(requested, content, session.cwd, session.session_dir), "completed"
     except OSError as exc:
         return f"error: {freehand._short_reason(exc)}", "failed"
 
@@ -391,10 +406,8 @@ def _permission(server: Any, session: Any, call_id: str, title: str, kind: str, 
 
 
 def _run_bash(session: Any, command: str, timeout_s: int) -> str:
-    env = os.environ.copy()
-    env["FREEHAND_SESSION"] = str(session.session_dir)
-    env["FREEHAND_TRANSCRIPT"] = str(session.session_dir / "transcript.json")
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    transcript = session.session_dir / "transcript.json"
+    env = backends.sanitized_bash_env(session.session_dir, transcript)
     argv = freehand._command_argv(command, "pillar-writer", session.cwd, session.session_dir)
     proc = subprocess.Popen(
         argv,
@@ -453,23 +466,97 @@ def _read_file(path: Path) -> str:
     return text
 
 
+def _is_reserved_session_path(path: Path, session_dir: Path) -> bool:
+    session_root = session_dir.resolve()
+    if not _within(path, session_root):
+        return False
+    rel = path.relative_to(session_root)
+    if not rel.parts:
+        return True
+    if rel.parts[0] in _RESERVED_SESSION_FILES or path.name in _RESERVED_SESSION_FILES:
+        return True
+    return any(part.startswith(".") for part in rel.parts)
+
+
+def _reject_symlink_ancestors(root: Path, rel: Path) -> None:
+    cur = root
+    for part in rel.parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if cur.is_symlink():
+            raise OSError("refusing to write symlink")
+
+
 def _write_file(path: Path, content: str, cwd: Path, session_dir: Path) -> str:
-    parent = path.parent
-    parent.mkdir(parents=True, exist_ok=True)
-    parent_real = parent.resolve()
-    if not (_within(parent_real, session_dir.resolve()) or _within(parent_real, cwd.resolve())):
+    encoded = content.encode("utf-8")
+    if len(encoded) > MAX_WRITE_BYTES:
+        raise OSError(f"content exceeds {MAX_WRITE_BYTES} byte write limit")
+    cwd_real = cwd.resolve()
+    session_real = session_dir.resolve()
+    candidate = path if path.is_absolute() else (cwd / path)
+    target_real = candidate.resolve()
+    in_session = _within(target_real, session_real)
+    in_workspace = _within(target_real, cwd_real)
+    if not (in_session or in_workspace):
         raise OSError("refusing to write outside workspace")
-    if path.is_symlink():
+    if in_session and _is_reserved_session_path(target_real, session_real):
+        raise OSError("cannot overwrite reserved session file")
+    root = session_real if in_session else cwd_real
+    rel = target_real.relative_to(root)
+    if not rel.parts:
+        raise IsADirectoryError("is a directory")
+    for base in (session_dir, session_real, cwd, cwd_real):
+        if _within(candidate, base):
+            _reject_symlink_ancestors(base, candidate.relative_to(base))
+            break
+    _reject_symlink_ancestors(root, rel)
+    if candidate.is_symlink() or target_real.is_symlink():
         raise OSError("refusing to write symlink")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o644)
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = os.open(root, flags)
     try:
-        os.write(fd, content.encode("utf-8"))
+        for part in rel.parts[:-1]:
+            try:
+                os.mkdir(part, 0o755, dir_fd=dir_fd)
+            except FileExistsError:
+                pass
+            next_fd = os.open(part, flags, dir_fd=dir_fd)
+            os.close(dir_fd)
+            dir_fd = next_fd
+        leaf = rel.parts[-1]
+        try:
+            existing = os.lstat(leaf, dir_fd=dir_fd)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            if stat.S_ISLNK(existing.st_mode):
+                raise OSError("refusing to write symlink")
+            if stat.S_ISDIR(existing.st_mode):
+                raise IsADirectoryError("is a directory")
+            if not stat.S_ISREG(existing.st_mode) or existing.st_nlink != 1:
+                raise OSError("refusing to overwrite hardlinked or non-regular file")
+        open_flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        mode = 0o600 if in_session else 0o644
+        fd = os.open(leaf, open_flags, mode, dir_fd=dir_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise OSError("refusing to overwrite hardlinked or non-regular file")
+            os.ftruncate(fd, 0)
+            view = memoryview(encoded)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
+            if in_session:
+                os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
-    if _within(path, session_dir.resolve()):
-        os.chmod(path, 0o600)
-    return f"wrote {path.name}"
+        os.close(dir_fd)
+    return f"wrote {leaf}"
 
 
 def _list_dir(path: Path) -> str:

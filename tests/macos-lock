@@ -8,7 +8,7 @@ trap 'rm -rf "$fixture"' EXIT
 # Build a clean PATH containing required tools while guaranteeing GNU flock is absent.
 clean_bin="$fixture/clean-bin"
 mkdir -p "$clean_bin"
-for cmd in bash sh python3 jq git date sed awk tr cut wc sort paste head tail grep rg dirname basename realpath mktemp mv cp rm mkdir chmod cat printf find shasum sha256sum plutil; do
+for cmd in bash sh python3 jq git date sed awk tr cut wc sort paste head tail grep rg dirname basename realpath mktemp mv cp rm mkdir chmod cat printf find shasum sha256sum plutil ln; do
   resolved=$(command -v "$cmd" 2>/dev/null || true)
   if [[ -n $resolved ]]; then
     ln -sf "$resolved" "$clean_bin/$cmd"
@@ -51,6 +51,17 @@ if python3 "$root/lib/aw_lock.py" --nonblock "$lock_file" -- sh -c 'exit 0'; the
 fi
 wait "$holder_pid"
 python3 "$root/lib/aw_lock.py" --nonblock "$lock_file" -- sh -c 'exit 0'
+
+# 1b. Symlink lock file must fail closed via O_NOFOLLOW
+sym_target="$fixture/locks/sym-target.txt"
+sym_lock="$fixture/locks/symlink.lock"
+printf 'untouched\n' >"$sym_target"
+ln -s "$sym_target" "$sym_lock"
+if python3 "$root/lib/aw_lock.py" "$sym_lock" -- sh -c 'exit 0' 2>/dev/null; then
+  printf 'not ok - aw_lock.py followed symlink lock file\n' >&2
+  exit 1
+fi
+[[ $(cat "$sym_target") == untouched ]] || { printf 'not ok - symlink target modified\n' >&2; exit 1; }
 
 # 2. Verify aw_audit and aw_task_refresh succeed without flock in PATH
 mkdir -p "$fixture/config/agent-workspaces/providers" "$fixture/data/agent-workspaces/repo-hash/set/.coordination/t1"

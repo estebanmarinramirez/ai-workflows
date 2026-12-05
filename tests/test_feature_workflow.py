@@ -350,6 +350,49 @@ class FeatureWorkflowTest(unittest.TestCase):
         self.assertEqual(git(self.repo, "branch", "--list", f"slice/execution/{dropped}").stdout.strip(), "")
         self.assert_sibling_untouched()
 
+    def test_pillar_validation_symlink_target_and_drop_containment(self) -> None:
+        bad_pillar = self.run_aw(
+            "feature", "start", str(self.repo),
+            "--slug", "bad-pil", "--pillars", "../escape", "--objective", "reject bad pillar",
+        )
+        self.assertNotEqual(bad_pillar.returncode, 0)
+        self.assertIn("invalid pillar", bad_pillar.stderr)
+
+        slug = "sym-tgt"
+        victim = self.root / "victim-target"
+        victim.mkdir()
+        (victim / "keep.txt").write_text("safe\n")
+        tgt_link = Path(f"/tmp/aw-feat-{self.repo_hash}-{slug}-tgt")
+        if tgt_link.exists() or tgt_link.is_symlink():
+            tgt_link.unlink()
+        tgt_link.symlink_to(victim)
+        self.addCleanup(lambda: tgt_link.unlink(missing_ok=True))
+
+        blocked = self.run_aw(
+            "feature", "start", str(self.repo),
+            "--slug", slug, "--pillars", "platform", "--objective", "reject symlink target",
+        )
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("symlink", blocked.stderr)
+        self.assertEqual((victim / "keep.txt").read_text(), "safe\n")
+
+        # Tampering slice_path in feature.json must be rejected by drop --force without touching victim.
+        drop_slug = "tamper-drop"
+        started = self.run_aw(
+            "feature", "start", str(self.repo),
+            "--slug", drop_slug, "--pillars", "platform", "--objective", "check drop guard",
+        )
+        self.assertEqual(started.returncode, 0, started.stderr)
+        feat_file = self.feature_dir(drop_slug) / "feature.json"
+        doc = json.loads(feat_file.read_text())
+        doc["pillars"]["platform"]["slice_path"] = str(victim)
+        feat_file.write_text(json.dumps(doc))
+
+        tampered = self.run_aw("feature", "drop", drop_slug, "--repo", str(self.repo), "--force")
+        self.assertNotEqual(tampered.returncode, 0)
+        self.assertIn("refusing slice_path", tampered.stderr)
+        self.assertEqual((victim / "keep.txt").read_text(), "safe\n")
+
 
 if __name__ == "__main__":
     unittest.main()

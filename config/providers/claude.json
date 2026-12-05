@@ -53,7 +53,7 @@
       "--permission-mode",
       "plan",
       "--disallowedTools",
-      "Edit,Write"
+      "Bash,Edit,Write"
     ]
   },
   "models": [

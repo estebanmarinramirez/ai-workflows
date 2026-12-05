@@ -20,7 +20,7 @@
       "effort": "high"
     },
     "grok": {
-      "model": "grok-4.6",
+      "model": "grok-4.7",
       "effort": "high",
       "plan": "Ultra"
     },

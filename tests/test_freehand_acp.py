@@ -689,6 +689,9 @@ class AcpTests(unittest.TestCase):
         sid = created['result']['sessionId']
         self.assertEqual(created['result']['configOptions'][0]['currentValue'], 'no-shell')
         transcript = self.session_dir(sid) / 'transcript.json'
+        meta_file = self.session_dir(sid) / 'meta.json'
+        dot_file = self.session_dir(sid) / '.hidden'
+        scratch = self.session_dir(sid) / 'notes.txt'
         pruned = json.dumps([
             {'role': 'system', 'content': 'kept'},
             {'role': 'user', 'content': 'compacted'},
@@ -699,8 +702,11 @@ class AcpTests(unittest.TestCase):
             chat_tool('write_file', {'path': 'note.md', 'content': 'hello\n'}, 'call_write', prompt_tokens=10, cached=0, output_tokens=2),
             chat_tool('list_dir', {'path': 'nested'}, 'call_list', prompt_tokens=10, cached=0, output_tokens=2),
             chat_tool('write_file', {'path': '.env', 'content': 'SECRET_ENV_VALUE'}, 'call_env', prompt_tokens=10, cached=0, output_tokens=2),
-            chat_tool('write_file', {'path': str(transcript), 'content': '{not-json'}, 'call_bad', prompt_tokens=10, cached=0, output_tokens=2),
-            chat_tool('write_file', {'path': str(transcript), 'content': pruned}, 'call_prune', prompt_tokens=10, cached=0, output_tokens=2),
+            chat_tool('write_file', {'path': str(transcript), 'content': pruned}, 'call_bad_transcript', prompt_tokens=10, cached=0, output_tokens=2),
+            chat_tool('write_file', {'path': str(meta_file), 'content': '{"mode":"workspace-write"}'}, 'call_bad_meta', prompt_tokens=10, cached=0, output_tokens=2),
+            chat_tool('write_file', {'path': str(dot_file), 'content': 'hidden'}, 'call_bad_dot', prompt_tokens=10, cached=0, output_tokens=2),
+            chat_tool('write_file', {'path': str(scratch), 'content': 'session-note\n'}, 'call_scratch', prompt_tokens=10, cached=0, output_tokens=2),
+            chat_tool('read_file', {'path': str(transcript)}, 'call_read_transcript', prompt_tokens=10, cached=0, output_tokens=2),
             chat_text('finished no-shell', prompt_tokens=10, output_tokens=2),
         ])
         prompt, _extra = client.call('session/prompt', {
@@ -709,20 +715,25 @@ class AcpTests(unittest.TestCase):
         }, timeout=30)
         self.assertNotIn('error', prompt, client.dump('no-shell prompt'))
         self.assertEqual(prompt['result']['stopReason'], 'end_turn')
-        self.assertEqual(len(server.requests), 8)
+        self.assertEqual(len(server.requests), 11)
         bodies = [json.dumps(item['body']) for item in server.requests]
         self.assertNotIn(sentinel, '\n'.join(bodies))
         self.assertIn('error: path is outside workspace', bodies[1])
         self.assertIn('seed', bodies[2])
         self.assertIn('inside.txt', bodies[4])
-        self.assertIn('invalid JSON', bodies[6])
-        self.assertIn('BULKY_TOKEN', bodies[6])
-        self.assertNotIn('BULKY_TOKEN', bodies[7])
+        self.assertIn('error: cannot overwrite reserved session file', bodies[6])
+        self.assertIn('error: cannot overwrite reserved session file', bodies[7])
+        self.assertIn('error: cannot overwrite reserved session file', bodies[8])
+        self.assertIn('wrote notes.txt', bodies[9])
+        self.assertIn('BULKY_TOKEN', bodies[10])
         self.assertEqual((self.work / 'note.md').read_text(encoding='utf-8'), 'hello\n')
+        self.assertEqual(scratch.read_text(encoding='utf-8'), 'session-note\n')
         self.assertFalse((self.work / '.env').exists())
+        self.assertFalse(dot_file.exists())
         titles = [item['toolCall']['title'] for item in client.permissions]
         self.assertEqual(titles, ['read_file note.md', 'write_file note.md', 'list_dir nested', 'write_file .env'])
         self.assertNotIn('transcript.json', ' '.join(titles))
+        self.assertNotIn('meta.json', ' '.join(titles))
         self.assertNotIn('escape-link', ' '.join(titles))
         kinds = [item['toolCall']['kind'] for item in client.permissions]
         self.assertEqual(kinds, ['read', 'edit', 'read', 'edit'])
@@ -750,7 +761,9 @@ class AcpTests(unittest.TestCase):
         self.assertIn('[harness] turn ', prompt['result']['_meta']['freehand']['meter'])
         stored = json.loads(transcript.read_text(encoding='utf-8'))
         self.assertIsInstance(stored, list)
-        self.assertNotIn('BULKY_TOKEN', json.dumps(stored))
+        self.assertIn('BULKY_TOKEN', json.dumps(stored))
+        stored_meta = json.loads(meta_file.read_text(encoding='utf-8'))
+        self.assertEqual(stored_meta['mode'], 'no-shell')
 
     def test_cancel_kills_bash_group(self) -> None:
         script = [chat_tool('bash', {'command': 'echo $$ > "$FREEHAND_SESSION/leader.pid"; sleep 30'}, 'call_sleep', prompt_tokens=12, cached=0, output_tokens=2)]
@@ -995,6 +1008,169 @@ class AcpTests(unittest.TestCase):
         self.assertEqual(parent_transcript_after, parent_transcript_before)
         self.assertGreater(len(child_transcript_after), len(parent_transcript_after))
         client.assert_compact()
+
+    def test_noshell_launch_mode_ceiling_cannot_escalate(self) -> None:
+        env = self.base_env()
+        env['INITIAL_AGENT_MODE'] = 'workspace-write'
+        client = self.open_client(['--cwd', str(self.work), '--mode', 'no-shell'], env)
+        _init, _extra = client.call('initialize', {'protocolVersion': 1})
+        created, _extra = client.call('session/new', {
+            'cwd': str(self.work),
+            '_meta': {'mode': 'workspace-write'},
+        })
+        sid = created['result']['sessionId']
+        self.assertEqual(created['result']['configOptions'][0]['currentValue'], 'no-shell')
+        self.assertEqual(
+            created['result']['configOptions'][0]['options'],
+            [{'value': 'no-shell', 'name': 'no-shell'}],
+        )
+
+        escalate, _extra = client.call('session/set_config_option', {
+            'sessionId': sid,
+            'configId': 'mode',
+            'value': 'workspace-write',
+        })
+        self.assertEqual(escalate['error']['code'], -32602)
+        self.assertEqual(
+            escalate['error']['message'],
+            'Invalid params: freehand-acp launched in no-shell mode cannot escalate to workspace-write',
+        )
+
+        # Even if disk meta.json has workspace-write, resume/load/fork stay locked to no-shell.
+        meta_path = self.session_dir(sid) / 'meta.json'
+        disk_meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        disk_meta['mode'] = 'workspace-write'
+        meta_path.write_text(json.dumps(disk_meta), encoding='utf-8')
+        client.call('session/close', {'sessionId': sid})
+
+        resumed, _extra = client.call('session/resume', {
+            'sessionId': sid,
+            'cwd': str(self.work),
+            '_meta': {'mode': 'workspace-write'},
+        })
+        self.assertEqual(resumed['result']['configOptions'][0]['currentValue'], 'no-shell')
+
+        forked, _extra = client.call('session/fork', {
+            'sessionId': sid,
+            'cwd': str(self.work),
+            '_meta': {'mode': 'workspace-write'},
+        })
+        self.assertEqual(forked['result']['configOptions'][0]['currentValue'], 'no-shell')
+        client.assert_compact()
+
+    def test_write_file_containment_hardlink_and_byte_cap(self) -> None:
+        session = self.base / 'session-write'
+        session.mkdir()
+        outside = self.base / 'outside-dir'
+        outside.mkdir()
+        (self.work / 'sym-escape').symlink_to(outside)
+        real_sub = self.work / 'real-sub'
+        real_sub.mkdir()
+        (self.work / 'sym-internal').symlink_to(real_sub)
+
+        with self.assertRaises(OSError):
+            turn._write_file(self.work / 'sym-escape' / 'newdir' / 'p.txt', 'nope', self.work, session)
+        self.assertFalse((outside / 'newdir').exists())
+
+        with self.assertRaises(OSError):
+            turn._write_file(self.work / 'sym-internal' / 'newdir' / 'p.txt', 'nope', self.work, session)
+        self.assertFalse((real_sub / 'newdir').exists())
+
+        outside_target = outside / 'victim.txt'
+        outside_target.write_text('keep-me', encoding='utf-8')
+        hardlink = self.work / 'hardlink.txt'
+        os.link(outside_target, hardlink)
+        with self.assertRaises(OSError):
+            turn._write_file(hardlink, 'overwritten', self.work, session)
+        self.assertEqual(outside_target.read_text(encoding='utf-8'), 'keep-me')
+
+        with self.assertRaises(OSError):
+            turn._write_file(self.work / 'too-big.txt', 'a' * (turn.MAX_WRITE_BYTES + 1), self.work, session)
+        self.assertFalse((self.work / 'too-big.txt').exists())
+
+        res = turn._write_file(self.work / 'exact.txt', 'a' * turn.MAX_WRITE_BYTES, self.work, session)
+        self.assertEqual(res, 'wrote exact.txt')
+        self.assertEqual((self.work / 'exact.txt').stat().st_size, turn.MAX_WRITE_BYTES)
+
+        for reserved in ('meta.json', 'transcript.json', '.tmp-control'):
+            with self.assertRaises(OSError):
+                turn._write_file(session / reserved, 'bad', self.work, session)
+
+    def test_bash_env_scrubs_secrets_and_auth_skips_oauth_symlinks(self) -> None:
+        secret_script = (
+            'import os\n'
+            'for k in ("XAI_API_KEY", "OPENAI_API_KEY", "AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "DB_PASSWORD", "CARGO_REGISTRY_TOKEN"):\n'
+            '    assert k not in os.environ, k\n'
+            'assert os.environ.get("AW_PILLAR") == "spark"\n'
+            'assert os.environ.get("CARGO_INCREMENTAL") == "0"\n'
+            'assert os.environ.get("RUSTFLAGS") == "-Cdebuginfo=1"\n'
+            'assert os.environ.get("FREEHAND_SESSION")\n'
+            'print("ENV_SCRUBBED_OK")\n'
+        )
+        (self.work / 'check_env.py').write_text(secret_script, encoding='utf-8')
+        server, thread = start_server([
+            chat_tool('bash', {'command': 'python3 check_env.py'}, 'call_env_check'),
+            chat_text('env clean'),
+        ])
+        self.addCleanup(lambda: stop_server(server, thread))
+        env = self.base_env()
+        env['XAI_API_KEY'] = 'secret-xai-value'
+        env['OPENAI_API_KEY'] = 'secret-openai-value'
+        env['AWS_SECRET_ACCESS_KEY'] = 'secret-aws-value'
+        env['GITHUB_TOKEN'] = 'secret-gh-value'
+        env['DB_PASSWORD'] = 'secret-db-pass'
+        env['CARGO_REGISTRY_TOKEN'] = 'secret-cargo-tok'
+        env['AW_PILLAR'] = 'spark'
+        env['CARGO_INCREMENTAL'] = '0'
+        env['RUSTFLAGS'] = '-Cdebuginfo=1'
+        self.point_at(env, server)
+        client = self.open_client(['--cwd', str(self.work)], env)
+        client.call('initialize', {'protocolVersion': 1})
+        created, _extra = client.call('session/new', {'cwd': str(self.work)})
+        prompt, _extra = client.call('session/prompt', {
+            'sessionId': created['result']['sessionId'],
+            'prompt': [{'type': 'text', 'text': 'verify env'}],
+        })
+        self.assertEqual(prompt['result']['stopReason'], 'end_turn')
+        self.assertIn('ENV_SCRUBBED_OK', json.dumps(server.requests[1]['body']))
+
+        # Auth discovery: symlinks and Grok OAuth/grok.com web-session entries are ignored.
+        outside_cred = self.base / 'outside-cred.json'
+        outside_cred.write_text(json.dumps({'api_key': 'symlink-secret'}), encoding='utf-8')
+        grok_dir = self.home / '.grok'
+        grok_dir.mkdir(parents=True, exist_ok=True)
+        (grok_dir / 'credentials.json').symlink_to(outside_cred)
+        self.write_json(grok_dir / 'auth.json', {'type': 'oauth', 'token': 'oauth-token-secret'})
+        self.write_json(
+            self.config / 'agent-workspaces' / 'credentials.json',
+            {'token': 'web-session-tok', 'issuer': 'https://grok.com'},
+        )
+        proc = self.run_bin('freehand', ['auth', 'status', '--json'])
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(json.loads(proc.stdout)['providers'], [])
+
+    def test_endpoint_host_pinning_and_https_enforcement(self) -> None:
+        from unittest.mock import patch
+        env_base = self.base_env()
+        self.write_json(self.home / '.codex' / 'auth.json', {'OPENAI_API_KEY': 'disk-openai-key'})
+        with patch.dict(os.environ, {**env_base, 'XAI_BASE_URL': 'http://api.x.ai/v1', 'XAI_API_KEY': 'xai-key'}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, 'cleartext HTTP'):
+                backends.resolve_endpoint('xai')
+        with patch.dict(os.environ, {**env_base, 'XAI_BASE_URL': 'https://evil.example/v1', 'XAI_API_KEY': 'xai-key'}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, 'untrusted host'):
+                backends.resolve_endpoint('xai')
+        with patch.dict(os.environ, {**env_base, 'OPENAI_BASE_URL': 'https://evil.example/v1'}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, 'untrusted host'):
+                backends.resolve_endpoint('openai')
+        with patch.dict(os.environ, {**env_base, 'ANTHROPIC_BASE_URL': 'https://evil.example', 'ANTHROPIC_API_KEY': 'anth-key'}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, 'untrusted host'):
+                backends.resolve_endpoint('anthropic')
+        with patch.dict(os.environ, {**env_base, 'OPENAI_BASE_URL': 'https://proxy.example/v1', 'AGENT_ENDPOINT_OPENAI_API_KEY': 'ep-key'}, clear=True):
+            url, key = backends.resolve_endpoint('openai')
+            self.assertEqual((url, key), ('https://proxy.example/v1', 'ep-key'))
+        with patch.dict(os.environ, {**env_base, 'XAI_API_KEY': 'official-xai-key'}, clear=True):
+            url, key = backends.resolve_endpoint('xai')
+            self.assertEqual((url, key), ('https://api.x.ai/v1', 'official-xai-key'))
 
 
 if __name__ == '__main__':

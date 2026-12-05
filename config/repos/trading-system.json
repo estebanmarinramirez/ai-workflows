@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "description": "Hydrogen nine-pillar Rust workspace configuration overlay",
-  "trunk_branch": "integration/research-quality-20261105",
+  "trunk_branch": "main",
   "pillars": [
     "platform",
     "research",

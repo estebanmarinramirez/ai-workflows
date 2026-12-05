@@ -152,11 +152,8 @@ def run(args: argparse.Namespace) -> int:
         _write_transcript(transcript, messages)
         turn += 1
         completion = backends.complete(
-            backend=backend,
-            model=args.model,
-            messages=messages,
-            system_prompt=system_prompt,
-            reasoning_effort=args.reasoning_effort,
+            backend=backend, model=args.model, messages=messages,
+            system_prompt=system_prompt, reasoning_effort=args.reasoning_effort,
         )
         totals["input_tokens"] += completion.input_tokens
         totals["cached_input_tokens"] += completion.cached_tokens
@@ -170,12 +167,8 @@ def run(args: argparse.Namespace) -> int:
             text = backends.visible_text(backend, completion.assistant)
             if args.output_format == "json" and not interactive:
                 print(json.dumps({
-                    "session_id": meta["session_id"],
-                    "model": args.model,
-                    "backend": backend,
-                    "turns": turn,
-                    "result": text,
-                    **totals,
+                    "session_id": meta["session_id"], "model": args.model,
+                    "backend": backend, "turns": turn, "result": text, **totals,
                 }, indent=2))
             elif text:
                 print(text)
@@ -188,16 +181,9 @@ def run(args: argparse.Namespace) -> int:
             continue
         meter = _meter_line(turn, completion, totals, str(meta["created_at"]))
         messages = _run_tool_calls(
-            calls=completion.tool_calls,
-            assistant=completion.assistant,
-            messages=messages,
-            backend=backend,
-            transcript=transcript,
-            cwd=Path(meta["cwd"]),
-            session_dir=session_dir,
-            profile=args.profile,
-            default_timeout=args.default_timeout_s,
-            meter=meter,
+            calls=completion.tool_calls, assistant=completion.assistant, messages=messages,
+            backend=backend, transcript=transcript, cwd=Path(meta["cwd"]),
+            session_dir=session_dir, profile=args.profile, default_timeout=args.default_timeout_s, meter=meter,
         )
         _persist(session_dir, meta, messages, totals, turn)
 
@@ -238,19 +224,9 @@ def _open_session(
     session_dir = root / session_id
     _ensure_private_dir(session_dir)
     meta = {
-        "session_id": session_id,
-        "cwd": str(cwd),
-        "model": args.model,
-        "backend": backend,
-        "profile": args.profile,
-        "created_at": now,
-        "updated_at": now,
-        "turns": 0,
-        "input_tokens": 0,
-        "cached_input_tokens": 0,
-        "output_tokens": 0,
-        "cost_usd": 0.0,
-        "title": "",
+        "session_id": session_id, "cwd": str(cwd), "model": args.model, "backend": backend,
+        "profile": args.profile, "created_at": now, "updated_at": now, "turns": 0,
+        "input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "title": "",
     }
     return session_dir, meta, []
 
@@ -288,17 +264,8 @@ def _prompt_user() -> str | None:
 
 
 def _run_tool_calls(
-    *,
-    calls: list[backends.ToolCall],
-    assistant: dict,
-    messages: list,
-    backend: str,
-    transcript: Path,
-    cwd: Path,
-    session_dir: Path,
-    profile: str,
-    default_timeout: int,
-    meter: str,
+    *, calls: list[backends.ToolCall], assistant: dict, messages: list, backend: str,
+    transcript: Path, cwd: Path, session_dir: Path, profile: str, default_timeout: int, meter: str,
 ) -> list:
     state = list(messages)
     outputs: list[tuple[str, str]] = []
@@ -341,12 +308,7 @@ def _adopt_edit(transcript: Path, backend: str, backup: list, pre_hash: str | No
 
 
 def _execute_call(
-    call: backends.ToolCall,
-    cwd: Path,
-    session_dir: Path,
-    transcript: Path,
-    profile: str,
-    default_timeout: int,
+    call: backends.ToolCall, cwd: Path, session_dir: Path, transcript: Path, profile: str, default_timeout: int,
 ) -> str:
     if call.error:
         return f"[harness] {call.error}"
@@ -381,19 +343,11 @@ def _timeout_value(raw: object, default_timeout: int) -> int:
 
 
 def _run_bash(command: str, timeout_s: int, cwd: Path, session_dir: Path, transcript: Path, profile: str) -> str:
-    env = os.environ.copy()
-    env["FREEHAND_SESSION"] = str(session_dir)
-    env["FREEHAND_TRANSCRIPT"] = str(transcript)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env = backends.sanitized_bash_env(session_dir, transcript)
     argv = _command_argv(command, profile, cwd, session_dir)
     proc = subprocess.Popen(
-        argv,
-        cwd=str(cwd),
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
+        argv, cwd=str(cwd), env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
     )
     return _capture(proc, timeout_s)
 
@@ -401,12 +355,14 @@ def _run_bash(command: str, timeout_s: int, cwd: Path, session_dir: Path, transc
 def _command_argv(command: str, profile: str, cwd: Path, session_dir: Path) -> list[str]:
     bash = ["/bin/bash", "-lc", command]
     sandbox = "/usr/bin/sandbox-exec"
-    if os.environ.get("FREEHAND_NO_SANDBOX") == "1" or not os.path.isfile(sandbox):
-        if profile == "pillar-reader" and not os.path.isfile(sandbox) and os.environ.get("FREEHAND_NO_SANDBOX") != "1":
-            print("[freehand] note: sandbox-exec unavailable; pillar-reader is enforced with a git status guard", file=sys.stderr)
+    if os.environ.get("FREEHAND_NO_SANDBOX") == "1":
+        return bash
+    if not os.path.isfile(sandbox):
+        if profile in ("pillar-reader", "safe"):
+            raise OSError(f"sandbox-exec unavailable for {profile} profile; set FREEHAND_NO_SANDBOX=1 to override")
         return bash
     if profile in ("pillar-reader", "safe"):
-        policy = _reader_policy(session_dir)
+        policy = _reader_policy(session_dir, cwd)
     elif profile in ("pillar-writer", "trusted"):
         policy = _writer_policy(cwd, session_dir)
     else:
@@ -421,25 +377,33 @@ def _sbpl_path(path: Path) -> str:
     return text
 
 
-def _reader_policy(session_dir: Path) -> str:
-    session = _sbpl_path(session_dir)
-    return "\n".join([
-        "(version 1)",
-        "(allow default)",
-        "(deny file-write*)",
-        f'(allow file-write* (subpath "{session}"))',
-        '(allow file-write* (literal "/dev/null"))',
-        '(allow file-write* (subpath "/private/var/folders"))',
-        '(allow file-write* (subpath "/var/folders"))',
-        "",
-    ])
+def _sbpl_tmpdir() -> str | None:
+    raw = os.environ.get("TMPDIR", "").strip()
+    if not raw or Path(raw).resolve() == Path("/"):
+        return None
+    return _sbpl_path(Path(raw))
+
+
+def _reader_policy(session_dir: Path, cwd: Path | None = None) -> str:
+    lines = ["(version 1)", "(allow default)", "(deny file-write*)", '(allow file-write* (literal "/dev/null"))']
+    tmpdir = _sbpl_tmpdir()
+    if tmpdir:
+        lines.append(f'(allow file-write* (subpath "{tmpdir}"))')
+    if cwd is not None:
+        lines.append(f'(deny file-write* (subpath "{_sbpl_path(cwd)}"))')
+    lines.append(f'(allow file-write* (subpath "{_sbpl_path(session_dir)}"))')
+    lines.append("")
+    return "\n".join(lines)
 
 
 def _writer_policy(cwd: Path, session_dir: Path) -> str:
     lines = ["(version 1)", "(allow default)", "(deny file-write*)"]
-    for path in (cwd, session_dir, Path("/tmp"), Path("/private/tmp"), Path("/private/var/folders"), Path("/var/folders"), Path("/dev")):
-        if path.exists() or str(path) in ("/tmp", "/private/tmp", "/dev", "/private/var/folders", "/var/folders"):
-            lines.append(f'(allow file-write* (subpath "{_sbpl_path(path)}"))')
+    for path in (cwd, session_dir):
+        lines.append(f'(allow file-write* (subpath "{_sbpl_path(path)}"))')
+    lines.append('(allow file-write* (literal "/dev/null"))')
+    tmpdir = _sbpl_tmpdir()
+    if tmpdir:
+        lines.append(f'(allow file-write* (subpath "{tmpdir}"))')
     lines.append("")
     return "\n".join(lines)
 
@@ -544,42 +508,82 @@ def _signal_group(pid: int, sig: int) -> None:
 
 def _git_porcelain(cwd: Path) -> str | None:
     try:
-        proc = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
+        proc = subprocess.run(["git", "status", "--porcelain"], cwd=str(cwd), capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if proc.returncode != 0:
-        return None
-    return proc.stdout
+    return proc.stdout if proc.returncode == 0 else None
 
 
 def _restore_worktree(cwd: Path, before: str, after: str) -> None:
-    subprocess.run(
-        ["git", "restore", "--worktree", "--staged", "."],
-        cwd=str(cwd),
-        capture_output=True,
-        text=True,
-        timeout=20,
-    )
-    current = _git_porcelain(cwd) or after
+    subprocess.run(["git", "restore", "--worktree", "--staged", "."], cwd=str(cwd), capture_output=True, text=True, timeout=20)
+    cwd_real, current = cwd.resolve(), _git_porcelain(cwd) or after
     for rel in _untracked(current) - _untracked(before):
-        target = cwd / rel.split(" -> ")[-1].strip().strip('"')
+        target = _safe_untracked_target(cwd_real, rel)
+        if target is None:
+            continue
         try:
-            if target.is_dir() and not target.is_symlink():
+            if target.is_symlink():
+                target.unlink()
+            elif target.is_dir():
+                fd = os.open(target, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+                os.close(fd)
                 shutil.rmtree(target)
-            elif target.exists() or target.is_symlink():
+            elif target.exists():
                 target.unlink()
         except OSError:
             continue
 
 
+def _safe_untracked_target(cwd_real: Path, rel: str) -> Path | None:
+    clean = rel.rstrip("/")
+    if not clean or "\x00" in clean or clean.startswith("/"):
+        return None
+    parts = Path(clean).parts
+    if Path(clean).is_absolute() or any(part in ("", ".", "..") for part in parts):
+        return None
+    cur = cwd_real
+    for part in parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink() or not cur.is_dir():
+            return None
+    target = cur / parts[-1]
+    if target.is_symlink():
+        return target
+    try:
+        target_real = target.resolve()
+        target_real.relative_to(cwd_real)
+    except (OSError, ValueError):
+        return None
+    return None if target_real == cwd_real else target
+
+
+_GIT_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _unquote_git_path(raw: str) -> str | None:
+    if not raw:
+        return None
+    if not (len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"'):
+        return raw
+    inner, out, pos = raw[1:-1], bytearray(), 0
+    for match in re.finditer(r'\\([abtnvfr"\\]|[0-7]{3}|.)', inner):
+        out.extend(inner[pos:match.start()].encode("utf-8"))
+        tok = match.group(1)
+        if tok in _GIT_ESCAPES:
+            out.append(_GIT_ESCAPES[tok])
+        elif len(tok) == 3 and all("0" <= c <= "7" for c in tok):
+            out.append(int(tok, 8))
+        else:
+            return None
+        pos = match.end()
+    if inner[pos:].endswith("\\"):
+        return None
+    out.extend(inner[pos:].encode("utf-8"))
+    return out.decode("utf-8", "strict")
+
+
 def _untracked(text: str) -> set[str]:
-    return {line[3:].strip() for line in text.splitlines() if line.startswith("?? ")}
+    return {p for line in text.splitlines() if line.startswith("?? ") and (p := _unquote_git_path(line[3:]))}
 
 
 def _meter_line(turn: int, completion: backends.Completion, totals: dict, created_at: str) -> str:

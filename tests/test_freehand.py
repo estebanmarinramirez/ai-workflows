@@ -640,6 +640,85 @@ class FreehandHarnessTests(unittest.TestCase):
         )
         self.assertNotEqual(busy.returncode, 0)
 
+    def test_restore_worktree_blocks_escape_and_symlinks(self) -> None:
+        from unittest.mock import patch
+        repo = self.base / 'restore-repo'
+        repo.mkdir()
+        self._git(repo, 'init')
+        self._git(repo, 'config', 'user.email', 'freehand@example.com')
+        self._git(repo, 'config', 'user.name', 'freehand')
+        (repo / 'README.md').write_text('seed\n', encoding='utf-8')
+        self._git(repo, 'add', 'README.md')
+        self._git(repo, 'commit', '-m', 'seed')
+
+        outside = self.base / 'outside-secret'
+        outside.mkdir()
+        secret_file = outside / 'secret.txt'
+        secret_file.write_text('keep-secret', encoding='utf-8')
+        (repo / 'escape-dir').symlink_to(outside)
+
+        # Synthetic porcelain lines trying to escape via ` -> `, `..`, `/abs`, or symlink subdir must not touch outside!
+        synthetic = (
+            f'?? foo -> {secret_file}\n'
+            f'?? "bar -> {secret_file}"\n'
+            f'?? {secret_file}\n'
+            '?? ../outside-secret/secret.txt\n'
+            '?? escape-dir/secret.txt\n'
+            '?? escape-dir/\n'
+        )
+        freehand._restore_worktree(repo, '', synthetic)
+        self.assertTrue(secret_file.exists())
+        self.assertEqual(secret_file.read_text(encoding='utf-8'), 'keep-secret')
+        self.assertFalse((repo / 'escape-dir').exists())
+        self.assertFalse((repo / 'escape-dir').is_symlink())
+
+        # Real git status with literal file named `foo -> ...` inside repo only deletes inside repo.
+        evil_local = repo / 'foo -> outside'
+        evil_local.write_text('local', encoding='utf-8')
+        sub = repo / 'sub dir'
+        sub.mkdir()
+        (sub / 'caf\u00e9.txt').write_text('utf8', encoding='utf-8')
+        after = freehand._git_porcelain(repo) or ''
+        freehand._restore_worktree(repo, '', after)
+        self.assertFalse(evil_local.exists())
+        self.assertFalse(sub.exists())
+        self.assertTrue(secret_file.exists())
+
+    def test_fail_closed_sandbox_and_tightened_policies(self) -> None:
+        from unittest.mock import patch
+        session = self.base / 'sess'
+        session.mkdir()
+        prev_no_sb = os.environ.pop('FREEHAND_NO_SANDBOX', None)
+        prev_tmp = os.environ.get('TMPDIR')
+        try:
+            scoped_tmp = self.base / 'scoped-tmp'
+            scoped_tmp.mkdir()
+            os.environ['TMPDIR'] = str(scoped_tmp)
+            with patch('os.path.isfile', return_value=False):
+                for prof in ('pillar-reader', 'safe'):
+                    with self.assertRaises(OSError):
+                        freehand._command_argv('true', prof, self.work, session)
+                argv_writer = freehand._command_argv('true', 'pillar-writer', self.work, session)
+                self.assertEqual(argv_writer, ['/bin/bash', '-lc', 'true'])
+
+            reader = freehand._reader_policy(session, self.work)
+            self.assertIn(str(scoped_tmp.resolve()), reader)
+            self.assertIn(f'(deny file-write* (subpath "{os.path.realpath(self.work)}"))', reader)
+            self.assertNotIn('(subpath "/private/var/folders")', reader)
+            self.assertNotIn('(subpath "/var/folders")', reader)
+
+            writer = freehand._writer_policy(self.work, session)
+            self.assertIn(str(scoped_tmp.resolve()), writer)
+            self.assertNotIn('(subpath "/dev")', writer)
+            self.assertNotIn('(subpath "/private/var/folders")', writer)
+        finally:
+            if prev_no_sb is not None:
+                os.environ['FREEHAND_NO_SANDBOX'] = prev_no_sb
+            if prev_tmp is None:
+                os.environ.pop('TMPDIR', None)
+            else:
+                os.environ['TMPDIR'] = prev_tmp
+
     def test_python_modules_stay_within_line_budget(self) -> None:
         for name in ('freehand.py', 'freehand_backends.py'):
             count = len((ROOT / 'lib' / name).read_text(encoding='utf-8').splitlines())

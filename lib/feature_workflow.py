@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 from contextlib import contextmanager
@@ -23,6 +24,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,47}$")
+PILLAR_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 BAD_SUFFIXES = ("-retry", "-repair", "-v2")
 SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
@@ -175,10 +177,50 @@ def _resolve_base(repo: Path, base: str | None) -> str:
 def _validate_pillars(repo: Path, overlay: dict[str, Any], pillars: list[str]) -> None:
     if not pillars or len(pillars) != len(set(pillars)):
         raise FeatureError("at least one unique pillar is required")
+    bad = [name for name in pillars if not PILLAR_RE.fullmatch(name)]
+    if bad:
+        raise FeatureError(f"invalid pillar name(s): {', '.join(bad)}; expected ^[a-z0-9][a-z0-9_-]*$")
     seams = overlay.get("seams") if isinstance(overlay.get("seams"), dict) else {}
     missing = [name for name in pillars if name not in seams and not (repo.parent / "pillars" / name).is_dir()]
     if missing:
         raise FeatureError("unknown pillar(s) " + ", ".join(missing) + "; expected overlay seams or sibling pillars")
+
+
+def _ensure_safe_target_dir(target: Path) -> None:
+    if target.is_symlink():
+        raise FeatureError(f"refusing symlink target directory: {target}")
+    try:
+        os.mkdir(target, 0o700)
+    except FileExistsError:
+        if target.is_symlink():
+            raise FeatureError(f"refusing symlink target directory: {target}")
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError as exc:
+        raise FeatureError(f"refusing unsafe target directory {target}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            raise FeatureError(f"unsafe target directory ownership or type: {target}")
+    finally:
+        os.close(fd)
+
+
+def _assert_slice_contained(raw_slice: str, slices_dir: Path) -> Path:
+    if not raw_slice.strip():
+        raise FeatureError("refusing empty slice_path")
+    slice_path = Path(raw_slice)
+    if slice_path.is_symlink():
+        raise FeatureError(f"refusing symlink slice_path: {slice_path}")
+    slices_real = slices_dir.resolve()
+    if slice_path.parent.resolve() != slices_real or not PILLAR_RE.fullmatch(slice_path.name):
+        raise FeatureError(f"refusing slice_path outside {slices_real}: {slice_path}")
+    if slice_path.exists():
+        slice_real = slice_path.resolve()
+        if slice_real.parent != slices_real or slice_real == slices_real:
+            raise FeatureError(f"refusing escaped slice_path: {slice_path}")
+    return slice_path
 
 
 def _lines(repo: Path, args: list[str]) -> list[str]:
@@ -284,7 +326,7 @@ def cmd_start(args: argparse.Namespace) -> dict[str, Any]:
             }
             _write_brief(brief, {"slug": args.slug, "pillar": pillar, "target_dir": target, "objective": args.objective, **meta})
             pillar_docs[pillar] = meta
-        Path(target).mkdir(parents=True, exist_ok=True)
+        _ensure_safe_target_dir(Path(target))
         doc = {
             "schema_version": 1, "slug": args.slug, "repo_name": repo.name, "repository": str(repo),
             "repo_hash": repo_hash_of(repo), "base_commit": base, "objective": args.objective,
@@ -401,6 +443,8 @@ def _npm_argv(changed: list[str], cwd: Path) -> list[list[str]]:
 
 def _run_union(repo: Path, doc: dict[str, Any], rows: list[dict[str, Any]], overlay: dict[str, Any], env: dict[str, str]) -> dict[str, Any]:
     union = Path(f"/tmp/aw-union-{doc['repo_hash']}-{doc['slug']}-{os.getpid()}")
+    if union.is_symlink():
+        raise FeatureError(f"refusing symlink union path: {union}")
     shutil.rmtree(union, ignore_errors=True)
     commands: list[dict[str, Any]] = []
     passed = True
@@ -439,7 +483,7 @@ def cmd_verify(args: argparse.Namespace) -> dict[str, Any]:
     commands_ok, pillar_results, union_result = True, [], None
     if not problems and not args.skip_commands:
         env = _build_env(load_overlay(doc["repo_name"]), str(doc["target_dir"]))
-        Path(str(doc["target_dir"])).mkdir(parents=True, exist_ok=True)
+        _ensure_safe_target_dir(Path(str(doc["target_dir"])))
         for item in rows:
             cwd, ran = Path(item["slice_path"]), []
             planned = [["cargo", str(item["check_alias"])], ["cargo", str(item["test_alias"])]] if (cwd / "Cargo.toml").is_file() else []
@@ -504,8 +548,12 @@ def _ancestor(repo: Path, older: str, newer: str) -> bool:
     return bool(older and newer and _git(repo, ["merge-base", "--is-ancestor", older, newer]).returncode == 0)
 
 
-def _remove_worktree(repo: Path, path: Path, *, force: bool) -> None:
-    if not path.exists() and not path.is_symlink():
+def _remove_worktree(repo: Path, path: Path, *, force: bool, slices_dir: Path | None = None) -> None:
+    if slices_dir is not None:
+        path = _assert_slice_contained(str(path), slices_dir)
+    if path.is_symlink():
+        raise FeatureError(f"refusing symlink slice_path: {path}")
+    if not path.exists():
         return
     args = ["worktree", "remove", str(path)]
     if force:
@@ -517,13 +565,23 @@ def _remove_worktree(repo: Path, path: Path, *, force: bool) -> None:
         shutil.rmtree(path, ignore_errors=True)
 
 
-def _close_slices(repo: Path, doc: dict[str, Any], *, force: bool) -> None:
+def _close_slices(repo: Path, doc: dict[str, Any], *, force: bool, slices_dir: Path | None = None) -> None:
+    expected_slices = slices_dir if slices_dir is not None else (_feature_dir(repo, str(doc["slug"])) / "slices")
     for meta in (doc.get("pillars") or {}).values():
-        _remove_worktree(repo, Path(str(meta.get("slice_path") or "")), force=force)
+        raw_slice = str(meta.get("slice_path") or "")
+        safe_slice = _assert_slice_contained(raw_slice, expected_slices)
+        _remove_worktree(repo, safe_slice, force=force, slices_dir=expected_slices)
         if meta.get("branch"):
             _git(repo, ["branch", "-D", str(meta["branch"])])
     if doc.get("target_dir"):
-        shutil.rmtree(doc["target_dir"], ignore_errors=True)
+        target_path = Path(str(doc["target_dir"]))
+        expected_target = Path(f"/tmp/aw-feat-{doc['repo_hash']}-{doc['slug']}-tgt")
+        if target_path.is_symlink():
+            raise FeatureError(f"refusing symlink target directory: {target_path}")
+        if target_path.exists():
+            if target_path.resolve() != expected_target.resolve():
+                raise FeatureError(f"refusing target directory outside expected path: {target_path}")
+            shutil.rmtree(target_path, ignore_errors=True)
     _git(repo, ["worktree", "prune"])
 
 
@@ -540,6 +598,8 @@ def _finish(path: Path, status: str, closeout: dict[str, Any], extra: dict[str, 
 
 def _merge_landed(repo: Path, doc: dict[str, Any], branch: str) -> str:
     land = Path(f"/tmp/aw-land-{doc['repo_hash']}-{doc['slug']}-{os.getpid()}")
+    if land.is_symlink():
+        raise FeatureError(f"refusing symlink land path: {land}")
     refs = [f"slice/{name}/{doc['slug']}" for name in (doc.get("pillars") or {})]
     try:
         _git(repo, ["worktree", "add", "--detach", str(land), doc["base_commit"]], check=True)
@@ -603,7 +663,7 @@ def cmd_land(args: argparse.Namespace) -> dict[str, Any]:
         for name, outcome in sync.items():
             if outcome == "fast_forwarded" and _git(repo, ["rev-parse", "--verify", "--quiet", f"refs/heads/pillar/{name}"]).returncode == 0:
                 _push(repo, f"pillar/{name}")
-    _close_slices(repo, doc, force=True)
+    _close_slices(repo, doc, force=True, slices_dir=state_path.parent / "slices")
     stored = _finish(state_path, "landed", {"outcome": "landed", "branch": branch, "commit": landed, "pillar_sync": sync, "closed_at": _now()})
     stored["landed_commit"] = landed
     return stored
@@ -621,14 +681,14 @@ def cmd_park(args: argparse.Namespace) -> dict[str, Any]:
             remote = f"park/{doc['slug']}/{item['pillar']}"
             _push(repo, f"refs/heads/{remote}", item["branch"])
             pushed.append(remote)
-    _close_slices(repo, doc, force=False)
+    _close_slices(repo, doc, force=False, slices_dir=state_path.parent / "slices")
     return _finish(state_path, "parked", {"outcome": "parked", "note": args.note or "", "pushed_refs": pushed, "recoverable_tips": tips, "closed_at": _now()})
 
 
 def cmd_drop(args: argparse.Namespace) -> dict[str, Any]:
     state_path, doc = _open_feature(args.slug, args.repo)
     tips = {item["pillar"]: item["head_commit"] for item in _live_rows(doc) if item["head_commit"]}
-    _close_slices(Path(doc["repository"]), doc, force=bool(args.force))
+    _close_slices(Path(doc["repository"]), doc, force=bool(args.force), slices_dir=state_path.parent / "slices")
     return _finish(
         state_path, "dropped",
         {"outcome": "dropped", "reason": args.reason or "", "recoverable_tips": tips, "closed_at": _now()},

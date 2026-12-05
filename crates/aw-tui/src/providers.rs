@@ -275,7 +275,7 @@ pub fn builtin_provider_catalog() -> Vec<ProviderSpec> {
             "--permission-mode".to_string(),
             "plan".to_string(),
             "--disallowedTools".to_string(),
-            "Edit,Write".to_string(),
+            "Bash,Edit,Write".to_string(),
         ],
     );
     claude_profiles.insert(
@@ -402,7 +402,7 @@ pub fn builtin_provider_catalog() -> Vec<ProviderSpec> {
             label: "Grok Build".to_string(),
             executable: "grok".to_string(),
             installed: false,
-            default_model: "grok-4.6".to_string(),
+            default_model: "grok-4.7".to_string(),
             default_effort: "high".to_string(),
             models: grok_models,
             profiles: grok_profiles,

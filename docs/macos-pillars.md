@@ -121,7 +121,7 @@ Only mount RAG servers for pillars that require them so context windows remain l
 | Provider | `pillar-writer` Flags | `pillar-reader` Flags |
 |---|---|---|
 | `agy` | `--mode accept-edits` | `--mode plan --sandbox` |
-| `claude` | `--permission-mode acceptEdits` | `--permission-mode plan --disallowedTools Edit,Write` |
+| `claude` | `--permission-mode acceptEdits` | `--permission-mode plan --disallowedTools Bash,Edit,Write` |
 | `codex` | `--sandbox workspace-write --ask-for-approval on-request` | `--sandbox read-only` |
 | `grok` | `--permission-mode acceptEdits` | `--permission-mode plan` |
 

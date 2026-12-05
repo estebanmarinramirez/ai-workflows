@@ -252,7 +252,7 @@ class Server:
             with self._sessions_lock: self.sessions[new_id] = forked
         except ValueError as exc: self.reply_error(req_id, -32602, str(exc)); return
         except OSError: LOG.error("session fork failed"); self.reply_error(req_id, -32603, "Internal error"); return
-        self.reply(req_id, {"sessionId": forked.session_id, "configOptions": _config_options(forked)})
+        self.reply(req_id, {"sessionId": forked.session_id, "configOptions": _config_options(forked, self.launch.mode)})
 
     def _session_open(self, req_id: Any, params: dict, *, resume: bool) -> None:
         try:
@@ -277,9 +277,9 @@ class Server:
                 self.notify("session/update", turn.usage_params(
                     session.session_id, used, cost, CONTEXT_WINDOW,
                 ))
-            self.reply(req_id, {"configOptions": _config_options(session)})
+            self.reply(req_id, {"configOptions": _config_options(session, self.launch.mode)})
             return
-        self.reply(req_id, {"sessionId": session.session_id, "configOptions": _config_options(session)})
+        self.reply(req_id, {"sessionId": session.session_id, "configOptions": _config_options(session, self.launch.mode)})
 
     def _set_config(self, req_id: Any, params: dict) -> None:
         session_id = _text_id(params.get("sessionId"))
@@ -291,11 +291,14 @@ class Server:
         if not isinstance(config_id, str):
             self.reply_error(req_id, -32602, "Unknown config option")
             return
-        allowed = _allowed(session, config_id)
+        allowed = _allowed(session, config_id, self.launch.mode)
         if allowed is None:
             self.reply_error(req_id, -32602, f"Unknown config option: {config_id}")
             return
         value = coerce_config_value(params.get("value"))
+        if config_id == "mode" and self.launch.mode == "no-shell" and value in MODES and value != "no-shell":
+            self.reply_error(req_id, -32602, "Invalid params: freehand-acp launched in no-shell mode cannot escalate to workspace-write")
+            return
         if value not in allowed:
             self.reply_error(req_id, -32602, f"Invalid value for {config_id}")
             return
@@ -309,7 +312,7 @@ class Server:
                 session.thought_level = value
             session._stamp_meta()
             freehand._write_json(session.session_dir / "meta.json", session.meta)
-        self.reply(req_id, {"configOptions": _config_options(session)})
+        self.reply(req_id, {"configOptions": _config_options(session, self.launch.mode)})
 
     def _prompt(self, req_id: Any, params: dict) -> None:
         session_id = _text_id(params.get("sessionId"))
@@ -464,6 +467,7 @@ class Server:
         session = _make_session(
             session_id, cwd, session_dir, mode, model, thought, backend, messages, meta, turn_count,
         )
+        session._stamp_meta()
         session.last_meter = str(meta.get("last_meter") or "")
         with self._sessions_lock:
             self.sessions[session_id] = session
@@ -491,6 +495,8 @@ class Server:
         return path
 
     def _initial_mode(self, params: dict, meta: dict | None) -> str:
+        if self.launch.mode == "no-shell":
+            return "no-shell"
         blob = params.get("_meta")
         if isinstance(blob, dict) and blob.get("mode") in MODES:
             return str(blob["mode"])
@@ -621,17 +627,18 @@ def main(argv: list[str] | None = None) -> int:
         return 130
 
 
-def _config_options(session: Session) -> list[dict[str, Any]]:
+def _config_options(session: Session, launch_mode: str | None = None) -> list[dict[str, Any]]:
+    modes = ["no-shell"] if launch_mode == "no-shell" else list(MODES)
     return [
-        _select("mode", session.mode, list(MODES)),
+        _select("mode", session.mode, modes),
         _select("model", session.model, _with_current(MODELS, session.model)),
         _select("thought_level", session.thought_level, _with_current(THOUGHTS, session.thought_level)),
     ]
 
 
-def _allowed(session: Session, config_id: str) -> list[str] | None:
+def _allowed(session: Session, config_id: str, launch_mode: str | None = None) -> list[str] | None:
     if config_id == "mode":
-        return list(MODES)
+        return ["no-shell"] if launch_mode == "no-shell" else list(MODES)
     if config_id == "model":
         return _with_current(MODELS, session.model)
     if config_id == "thought_level":

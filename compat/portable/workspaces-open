@@ -1086,7 +1086,11 @@ if ((spawn_orchestrator == 1)); then
       exit 1
     fi
     orchestrator_provider=$(agent-workspaces role-provider "$orchestrator_provider" orchestrator "$workspace_id" 2>/dev/null || printf '%s' "$orchestrator_provider")
-    command=$(build_agent_command "$orchestrator_provider" fresh trusted '' '' '' orchestrator "$workspace_id")
+    orch_profile=trusted
+    if [[ -n $pillar_name ]]; then
+      orch_profile=$(resolve_role_profile "$orchestrator_provider" pillar-writer trusted)
+    fi
+    command=$(build_agent_command "$orchestrator_provider" fresh "$orch_profile" '' '' '' orchestrator "$workspace_id")
     [[ $orchestrator_provider == claude ]] && command+=" --remote-control $(printf %q "Workspaces · $set_slug")"
     case "$orchestrator_provider" in
       agy|claude|codex)
@@ -1113,7 +1117,7 @@ if ((spawn_orchestrator == 1)); then
     tmux set-option -q -t "$orchestrator_session" @aw_role orchestrator
     tmux set-option -q -t "$orchestrator_session" @aw_assignment_role ORCHESTRATOR
     tmux set-option -q -t "$orchestrator_session" @aw_provider "$orchestrator_provider"
-    tmux set-option -q -t "$orchestrator_session" @aw_profile trusted
+    tmux set-option -q -t "$orchestrator_session" @aw_profile "$orch_profile"
     tmux set-option -q -t "$orchestrator_session" @aw_model "$orch_model"
     tmux set-option -q -t "$orchestrator_session" @aw_effort "$orch_effort"
     tmux set-option -q -t "$orchestrator_session" @aw_branch "$orchestrator_branch"
@@ -1164,7 +1168,8 @@ if ((is_darwin_panel == 1)); then
   if ((spawn_orchestrator == 1)); then
     panel_roles+=(orchestrator)
     panel_sessions+=("$orchestrator_session")
-    panel_labels+=("$(format_pane_label "orchestrator" "$orchestrator_provider" "trusted" "$orchestrator_branch" "${session_initial_sids[$orchestrator_session]:-}")")
+    panel_orch_profile=${orch_profile:-trusted}
+    panel_labels+=("$(format_pane_label "orchestrator" "$orchestrator_provider" "$panel_orch_profile" "$orchestrator_branch" "${session_initial_sids[$orchestrator_session]:-}")")
   fi
 
   panel_spec="$launch_mode:${panel_roles[*]}"

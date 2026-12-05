@@ -196,6 +196,19 @@ verifier_cmd=$("$stub_bin/agent-workspaces" provider-command "$verifier_provider
 [[ $lead_cmd == *"acceptEdits"* || $lead_cmd == *"workspace-write"* || $lead_cmd == *"accept-edits"* ]]
 [[ $reviewer_cmd == *"read-only"* || $reviewer_cmd == *"disallowed"* || $reviewer_cmd == *"'plan'"* ]]
 [[ $verifier_cmd == *"read-only"* || $verifier_cmd == *"disallowed"* || $verifier_cmd == *"'plan'"* ]]
+jq -e '.profiles["pillar-reader"] | index("Bash,Edit,Write") != null' "$XDG_CONFIG_HOME/agent-workspaces/providers/claude.json" >/dev/null
+
+# 4b. Verify orchestrator in pillar mode runs under a sandboxed/scoped pillar profile, never --approve-for-me or yolo bypass
+orch_codex_trusted=$("$stub_bin/agent-workspaces" provider-command codex fresh trusted '' '' orchestrator "$expected_wid")
+orch_codex_yolo=$("$stub_bin/agent-workspaces" provider-command codex fresh yolo '' '' orchestrator "$expected_wid")
+orch_claude_yolo=$("$stub_bin/agent-workspaces" provider-command claude fresh yolo '' '' orchestrator "$expected_wid")
+orch_agy_yolo=$("$stub_bin/agent-workspaces" provider-command agy fresh yolo '' '' orchestrator "$expected_wid")
+orch_grok_yolo=$("$stub_bin/agent-workspaces" provider-command grok fresh yolo '' '' orchestrator "$expected_wid")
+[[ $orch_codex_trusted == *"'--sandbox' 'workspace-write'"* && $orch_codex_trusted != *"--approve-for-me"* ]]
+[[ $orch_codex_yolo == *"'--sandbox' 'workspace-write'"* && $orch_codex_yolo != *"dangerously-bypass"* ]]
+[[ $orch_claude_yolo == *"'--permission-mode' 'acceptEdits'"* && $orch_claude_yolo != *"bypassPermissions"* ]]
+[[ $orch_agy_yolo == *"'--mode' 'accept-edits'"* && $orch_agy_yolo != *"dangerously-skip-permissions"* ]]
+[[ $orch_grok_yolo == *"'--permission-mode' 'acceptEdits'"* && $orch_grok_yolo != *"bypassPermissions"* ]]
 
 # 5. Verify profile fallback when pillar-writer / pillar-reader are absent from a provider manifest
 codex_manifest="$XDG_CONFIG_HOME/agent-workspaces/providers/codex.json"
@@ -310,6 +323,7 @@ EOF
     test "$("$live_bin/tmux" show-option -qv -t "$s" status)" = "off"
   done
   test "$("$live_bin/tmux" show-option -qv -t "$grid_orch" @aw_workdir)" = "$spark_canonical"
+  test "$("$live_bin/tmux" show-option -qv -t "$grid_orch" @aw_profile)" = "pillar-writer"
   orch_live_cwd=$("$live_bin/tmux" display-message -p -t "$grid_orch" '#{pane_current_path}')
   test "$orch_live_cwd" = "$spark_canonical"
   test "$("$live_bin/tmux" list-panes -t "$grid_panel:agents" | wc -l | tr -d ' ')" -eq 4
